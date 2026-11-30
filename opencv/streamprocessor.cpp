@@ -269,6 +269,7 @@ void StreamProcessor::startTemplateTracking(int centerX,
     m_templateRequestHeight = std::max(1, boxHeight);
     m_templateTrackRequestPending = true;
     m_templateTrackingActive = true;
+    m_templatePassthroughAfterLost = false;
     m_templateTimestamp.invalidate();
     m_centerX = -1;
     m_centerY = -1;
@@ -293,6 +294,7 @@ void StreamProcessor::stopTemplateTracking()
 {
     m_templateTrackRequestPending = false;
     m_templateTrackingActive = false;
+    m_templatePassthroughAfterLost = false;
     m_templateTracker.reset();
     m_templateTimestamp.invalidate();
     m_centerX = -1;
@@ -303,6 +305,15 @@ void StreamProcessor::stopTemplateTracking()
     idle.status = TrackStatus::Idle;
     emit templateTracked(idle);
     qDebug() << "[StreamProcessor] template tracking stopped";
+}
+
+void StreamProcessor::setTemplateVideoSource(QObject *source)
+{
+    m_templateVideoSource = qobject_cast<VlcVideoItem *>(source);
+    qDebug() << "[StreamProcessor] template video source:"
+             << (m_templateVideoSource
+                 ? m_templateVideoSource->objectName()
+                 : QStringLiteral("<fallback to CCD source>"));
 }
 
 void StreamProcessor::drawTemplateTrack(cv::Mat &frame,
@@ -385,10 +396,15 @@ void StreamProcessor::processFrame() {
     }
 
     const int targetInterval = std::max(5, 1000 / m_targetFps);
-    const bool templateActive =
+    const bool templateProcessingActive =
             m_templateTrackingActive || m_templateTrackRequestPending;
-    if ((!m_inferenceEnabled.load() && !templateActive)
-            || (m_videoSource && !m_videoSource->cpuFrameConsumer())) {
+    const bool templateFrameActive =
+            templateProcessingActive || m_templatePassthroughAfterLost;
+    VlcVideoItem *activeSource =
+            templateFrameActive && m_templateVideoSource
+            ? m_templateVideoSource : m_videoSource;
+    if ((!m_inferenceEnabled.load() && !templateFrameActive)
+            || (activeSource && !activeSource->cpuFrameConsumer())) {
         m_timer->start(targetInterval);
         return;
     }
@@ -397,8 +413,8 @@ void StreamProcessor::processFrame() {
     frameTimer.start();
 
     cv::Mat frame;
-    if (m_videoSource) {
-        QImage rawFrame = m_videoSource->grabFrame();
+    if (activeSource) {
+        QImage rawFrame = activeSource->grabFrame();
         if (!rawFrame.isNull()) {
             cv::Mat rgbaMat(rawFrame.height(), rawFrame.width(),
                             CV_8UC4, const_cast<uchar*>(rawFrame.bits()),
@@ -415,7 +431,7 @@ void StreamProcessor::processFrame() {
     applyImageProcessing(frame);
     std::vector<OnnxDetection> detections;
 
-    if (templateActive) {
+    if (templateProcessingActive) {
         cv::Mat gray;
         cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
 
@@ -452,8 +468,11 @@ void StreamProcessor::processFrame() {
         }
 
         if (result.status == TrackStatus::Lost) {
-            // Lost 后不自动全画面重检测，停止模板入口并等待用户重新框选。
+            // Lost 后不自动全画面重检测，但仍继续回传实时原始帧。
+            // 否则 VlcVideoItem 会一直重绘最后一张带跟踪框的 processedFrame，
+            // 表现为视频画面冻结。
             m_templateTrackingActive = false;
+            m_templatePassthroughAfterLost = true;
         }
 
         if (m_templateTracker.isInitialized()) {
@@ -467,6 +486,11 @@ void StreamProcessor::processFrame() {
                      << "size" << cvRound(result.box.width)
                      << "x" << cvRound(result.box.height);
         }
+    } else if (m_templatePassthroughAfterLost) {
+        const std::string lostLabel = "TARGET LOST - SELECT TARGET AGAIN";
+        cv::putText(frame, lostLabel, cv::Point(8, 22),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.50,
+                    cv::Scalar(0, 0, 255), 1, cv::LINE_AA);
     } else {
         // 保留原有 YOLO 外引导检测路径；存在手动模板跟踪时，
         // 模板路径优先运行，避免两种检测同时争用 D2000 计算资源。
@@ -544,13 +568,13 @@ void StreamProcessor::processFrame() {
     cv::flip(frame, frame, 0);
     QImage img = cvMatToQImage(frame);
     if (!img.isNull()) {
-        if (m_videoSource) {
-            m_videoSource->submitProcessedFrame(img);
+        if (activeSource) {
+            activeSource->submitProcessedFrame(img);
         }
         emit frameReady(img);
     }
 
-    if (!templateActive) {
+    if (!templateFrameActive) {
         emit detectionsReady(detections);
     }
 

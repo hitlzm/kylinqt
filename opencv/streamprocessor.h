@@ -117,6 +117,7 @@ public slots:
                                int boxWidth,
                                int boxHeight);
     void stopTemplateTracking();
+    void setTemplateVideoSource(QObject *source);
     // 这里槽函数监听外引导源切换为CCD相机时，以固定时间间隔发送角度信息给转台线程
     // void CCDguide(){
     //     //如果为外引导模式，且外引导源为CCD相机
@@ -192,6 +193,8 @@ private:
     TargetTracker m_templateTracker;
     bool m_templateTrackingActive = false;
     bool m_templateTrackRequestPending = false;
+    bool m_templatePassthroughAfterLost = false;
+    VlcVideoItem *m_templateVideoSource = nullptr;
     int m_templateRequestCenterX = -1;
     int m_templateRequestCenterY = -1;
     int m_templateRequestWidth = 0;

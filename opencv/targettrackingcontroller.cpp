@@ -1,6 +1,7 @@
 #include "targettrackingcontroller.h"
 
 #include "streamprocessor.h"
+#include "vlcvideo/VlcVideoItem.h"
 
 #include <QMetaObject>
 
@@ -50,6 +51,17 @@ void TargetTrackingController::startTracking(int centerX,
                                              int boxWidth,
                                              int boxHeight)
 {
+    startTracking(nullptr, centerX, centerY, boxWidth, boxHeight);
+}
+
+void TargetTrackingController::startTracking(QObject *videoSource,
+                                             int centerX,
+                                             int centerY,
+                                             int boxWidth,
+                                             int boxHeight)
+{
+    QObject *previousSource = m_trackedSource.data();
+    m_trackedSource = qobject_cast<VlcVideoItem *>(videoSource);
     m_requestedCenterX = centerX;
     m_requestedCenterY = centerY;
     m_boxWidth = std::max(1, boxWidth);
@@ -59,7 +71,7 @@ void TargetTrackingController::startTracking(int centerX,
     m_matchValid = false;
     m_status = TrackStatus::Initializing;
 
-    if (!m_tracking) {
+    if (!m_tracking || previousSource != m_trackedSource.data()) {
         m_tracking = true;
         emit trackingChanged();
     }
@@ -71,6 +83,7 @@ void TargetTrackingController::stopTracking()
 {
     const bool wasTracking = m_tracking;
     m_tracking = false;
+    m_trackedSource.clear();
     m_matchValid = false;
     m_status = TrackStatus::Idle;
     m_centerX = -1;
@@ -97,6 +110,10 @@ void TargetTrackingController::dispatchStart()
         return;
     }
 
+    QMetaObject::invokeMethod(m_processor,
+                              "setTemplateVideoSource",
+                              Qt::QueuedConnection,
+                              Q_ARG(QObject *, m_trackedSource.data()));
     QMetaObject::invokeMethod(m_processor,
                               "startTemplateTracking",
                               Qt::QueuedConnection,

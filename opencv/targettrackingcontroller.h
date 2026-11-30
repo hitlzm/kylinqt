@@ -18,6 +18,7 @@ class TargetTrackingController : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(bool tracking READ tracking NOTIFY trackingChanged)
+    Q_PROPERTY(QObject *trackedSource READ trackedSource NOTIFY trackingChanged)
     Q_PROPERTY(bool matchValid READ matchValid NOTIFY matchChanged)
     Q_PROPERTY(int status READ status NOTIFY matchChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY matchChanged)
@@ -35,6 +36,7 @@ public:
     void setProcessor(StreamProcessor *processor);
 
     bool tracking() const { return m_tracking; }
+    QObject *trackedSource() const { return m_trackedSource.data(); }
     bool matchValid() const { return m_matchValid; }
     int status() const { return static_cast<int>(m_status); }
     QString statusText() const;
@@ -47,6 +49,11 @@ public:
     qreal processTimeMs() const { return m_processTimeMs; }
 
     Q_INVOKABLE void startTracking(int centerX,
+                                   int centerY,
+                                   int boxWidth,
+                                   int boxHeight);
+    Q_INVOKABLE void startTracking(QObject *videoSource,
+                                   int centerX,
                                    int centerY,
                                    int boxWidth,
                                    int boxHeight);
@@ -63,6 +70,7 @@ private:
     void dispatchStart();
 
     QPointer<StreamProcessor> m_processor;
+    QPointer<QObject> m_trackedSource;
     bool m_tracking = false;
     bool m_matchValid = false;
     TrackStatus m_status = TrackStatus::Idle;

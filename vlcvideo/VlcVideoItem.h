@@ -41,6 +41,9 @@ class VlcVideoItem : public QQuickFramebufferObject
                READ targetSelectionMode
                WRITE setTargetSelectionMode
                NOTIFY targetSelectionModeChanged)
+    Q_PROPERTY(bool targetSelectionSupported
+               READ targetSelectionSupported
+               NOTIFY targetSelectionSupportedChanged)
     Q_PROPERTY(bool recording READ recording NOTIFY recordingChanged)
 
 public:
@@ -130,6 +133,7 @@ public:
     // 不再把左键作为图像导引头的像素偏差点击。
     bool targetSelectionMode() const { return m_targetSelectionMode; }
     void setTargetSelectionMode(bool on);
+    bool targetSelectionSupported() const;
 
     // ── 视频接收侧延迟探针（测试用，默认关闭）──────────────
     /// 等价于环境变量 KYLIN_LATPROBE=1；打开后无需重启即可持续测量
@@ -161,6 +165,7 @@ signals:
     void ccdDisplayRotationEnabledChanged();
     void displayRotationChanged();
     void targetSelectionModeChanged();
+    void targetSelectionSupportedChanged();
     void recordingChanged();
     void stopped();
     void ended();

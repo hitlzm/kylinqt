@@ -31,6 +31,13 @@ static const QLatin1String kTemporaryCcdRotationUrl(
         "rtsp://localhost:8554/live");
 static constexpr qreal kCcdDisplayRotationDegrees = -22.5;
 
+static bool isKnownCcdStreamUrl(const QString &url)
+{
+    return url.compare(kCcdRotationUrl, Qt::CaseInsensitive) == 0
+            || url.compare(kTemporaryCcdRotationUrl,
+                           Qt::CaseInsensitive) == 0;
+}
+
 // ══════════════════════════════════════════════════════════════════
 // 视频源默认解码模式
 //
@@ -940,13 +947,21 @@ void VlcVideoItem::setCpuFrameConsumer(bool on)
 void VlcVideoItem::setCcdSource(bool on)
 {
     if (m_ccdSource.load() != on) {
+        const bool wasSelectionSupported = targetSelectionSupported();
         m_ccdSource.store(on);
         refreshDisplayRotation();
         if (m_ccdLatencyProbe)
             m_ccdLatencyProbe->notePlaybackStart();
         emit ccdSourceChanged();
+        if (wasSelectionSupported != targetSelectionSupported())
+            emit targetSelectionSupportedChanged();
         update();
     }
+}
+
+bool VlcVideoItem::targetSelectionSupported() const
+{
+    return m_ccdSource.load() || isKnownCcdStreamUrl(m_source);
 }
 
 void VlcVideoItem::setCcdDisplayRotationEnabled(bool on)
@@ -1155,8 +1170,11 @@ QVariantMap VlcVideoItem::ccdLatencyProbeStats() const
 void VlcVideoItem::setSource(const QString &url)
 {
     if (m_source != url) {
+        const bool wasSelectionSupported = targetSelectionSupported();
         m_source = url;
         emit sourceChanged();
+        if (wasSelectionSupported != targetSelectionSupported())
+            emit targetSelectionSupportedChanged();
         refreshDisplayRotation();
         ensureMpvCreated();  // QML 对象构造完成后，首次 setSource 时才初始化 mpv
         // 延迟探针跟随视频源：udp:// 组播地址开始抓包；空串或非组播协议则停止
@@ -1585,7 +1603,7 @@ void VlcVideoItem::processMpvEvents()
 void VlcVideoItem::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton) {
-        if (m_targetSelectionMode && m_ccdSource.load()) {
+        if (m_targetSelectionMode && targetSelectionSupported()) {
             int frameX = 0;
             int frameY = 0;
             if (!mapItemPointToFrame(event->localPos().x(),

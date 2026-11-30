@@ -16,11 +16,17 @@ struct TrackConfig
     int coarseRadiusPx = 2;
     int minSearchMarginPx = 6;
     int maxSearchMarginPx = 40;
+    int recoverySearchMarginPx = 96;
     double acceptConfidence = 0.55;
     double updateConfidence = 0.78;
     double minAppearance = 0.35;
+    double minAnchorConfirmation = 0.30;
+    double updateAnchorConfirmation = 0.50;
+    double maxUpdateDisplacementRatio = 0.85;
+    double maxVelocityPxPerSec = 1500.0;
     double templateAlpha = 0.10;
     double multiScaleTriggerMargin = 0.10;
+    int templateUpdateStableFrames = 3;
     int maxCoastFrames = 10;
     int lostFrames = 15;
     bool enableMotionGate = true;
@@ -102,7 +108,9 @@ private:
         float predictionScore = 0.0f;
         float motionSupport = 0.5f;
         float confidence = 0.0f;
+        float anchorConfirmation = 0.0f;
         bool usedAnchor = false;
+        bool usedRecovery = false;
     };
 
     static float normalizeDt(qint64 timestampNs, qint64 previousNs,
@@ -117,12 +125,13 @@ private:
     void resetKalman(const cv::Point2f &center);
     void configureKalman(float dt);
     cv::Rect dynamicSearchRect(const cv::Point2f &predictedCenter,
-                               float dt) const;
+                               float dt,
+                               int radiusOverride = -1) const;
     MatchCandidate matchAtScale(const cv::Mat &gray,
                                 const cv::Rect &searchRect,
                                 const cv::Mat &baseTemplate,
                                 float scale,
-                                const cv::Point2f &predictedCenter,
+                                const cv::Point2f &predictionReference,
                                 float searchRadius,
                                 bool usedAnchor) const;
     void prepareMotionMask(const cv::Mat &gray,
@@ -131,9 +140,10 @@ private:
                           const cv::Size2f &targetSize) const;
     MatchCandidate chooseBestCandidate(const cv::Mat &gray,
                                        const cv::Rect &searchRect,
-                                       const cv::Point2f &predictedCenter,
+                                       const cv::Point2f &predictionReference,
                                        float searchRadius,
-                                       bool allowMultiScale);
+                                       bool allowMultiScale,
+                                       bool usedRecovery);
     void updateCurrentTemplate(const cv::Mat &matchedPatch);
 
     TrackConfig m_config;

@@ -133,6 +133,39 @@ void testStationaryTarget()
     }
 }
 
+void testFastCameraJumpRecovery()
+{
+    TargetTracker tracker;
+    cv::Rect initialTarget(68, 104, 26, 26);
+    cv::Mat first = syntheticFrame(initialTarget, 40, true);
+    require(tracker.initialize(first, cv::Rect2f(initialTarget), 0),
+            "fast-camera target initialization");
+
+    // 模拟镜头连续快速摇动，每帧造成约 75 像素位移，远大于常规搜索窗。
+    for (int jumpIndex = 0; jumpIndex < 3; ++jumpIndex) {
+        cv::Rect jumpedTarget(143 + jumpIndex * 75, 104, 26, 26);
+        cv::Mat jumped = syntheticFrame(
+                    jumpedTarget, 41 + jumpIndex, true);
+        const TrackResult result = tracker.process(
+                    jumped, static_cast<qint64>(jumpIndex + 1) * 33333333);
+        require(result.status == TrackStatus::Tracking,
+                "expanded recovery search reacquires fast camera jump");
+        const float error = centerError(result, jumpedTarget);
+        if (error > 5.0f) {
+            std::cerr << "jump " << jumpIndex
+                      << " result=(" << result.center.x << ","
+                      << result.center.y << ") error=" << error
+                      << " appearance=" << result.appearance
+                      << " anchor=" << result.anchorScore
+                      << " confidence=" << result.confidence << '\n';
+            require(false,
+                    "recovered target remains on the original target center");
+        }
+        require(!result.templateUpdated,
+                "recovery frame does not overwrite the current template");
+    }
+}
+
 void testInvalidInitialization()
 {
     TargetTracker tracker;
@@ -149,6 +182,7 @@ int main()
 {
     testMovingTarget();
     testStationaryTarget();
+    testFastCameraJumpRecovery();
     testInvalidInitialization();
     std::cout << "template_tracker_selftest: PASS\n";
     return 0;

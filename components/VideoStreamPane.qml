@@ -20,8 +20,13 @@ Rectangle {
     property bool magnifierVisible: false
     property bool showHeader: true
     property bool templateSelectionArmed: false
+    readonly property bool targetSelectionSupported:
+        videoPlayer.targetSelectionSupported
+    readonly property bool trackingSourceMatches:
+        targetTracker.trackedSource === videoPlayer
     readonly property bool templateTrackingActive:
-        isCcd && targetTracker.tracking
+        targetSelectionSupported && targetTracker.tracking
+        && trackingSourceMatches
     property real _templateSelectionX: 0
     property real _templateSelectionY: 0
     property real _templateSelectionWidth: 0
@@ -61,9 +66,9 @@ Rectangle {
     onStreamConnectedChanged: {
         if (isCcd) {
             ccdData.setVideoStreamConnected(streamConnected)
-            if (!streamConnected)
-                cancelTemplateTracking()
         }
+        if (!streamConnected && ownsTemplateTracking())
+            cancelTemplateTracking()
     }
 
     // ========== 标题和连接状态 ==========
@@ -142,7 +147,7 @@ Rectangle {
     Item {
         anchors.fill: videoPlayer
         clip: true
-        visible: root.isCcd
+        visible: root.targetSelectionSupported
         z: 1
 
         Rectangle {
@@ -243,11 +248,12 @@ Rectangle {
         }
 
         CusButton_Blue {
-            visible: root.isCcd
+            visible: root.targetSelectionSupported
             text: root.templateSelectionArmed
                   ? "拖动框选..."
-                  : (targetTracker.tracking ? "重新框选" : "框选目标")
+                  : (root.trackingSourceMatches ? "重新框选" : "框选目标")
             enabled: root.streamConnected
+                     && root.targetSelectionSupported
             Layout.fillWidth: true
             Layout.preferredHeight: 40
             onClicked: root.beginTemplateSelection()
@@ -313,7 +319,7 @@ Rectangle {
         _connected = false
         _stopped = false
         _isPlaying = false
-        if (isCcd)
+        if (ownsTemplateTracking())
             cancelTemplateTracking()
         videoPlayer.ccdSource = isCcd
         videoPlayer.stop()
@@ -334,7 +340,7 @@ Rectangle {
         _connected = false
         _stopped = true
         _isPlaying = false
-        if (isCcd)
+        if (ownsTemplateTracking())
             cancelTemplateTracking()
         stopOverlay.visible = true
     }
@@ -344,7 +350,7 @@ Rectangle {
         _connected = false
         _stopped = false
         _isPlaying = false
-        if (isCcd)
+        if (ownsTemplateTracking())
             cancelTemplateTracking()
         stopOverlay.visible = true
         if (_retrying)
@@ -391,7 +397,7 @@ Rectangle {
     }
 
     function beginTemplateSelection() {
-        if (!isCcd || !streamConnected)
+        if (!streamConnected || !targetSelectionSupported)
             return
 
         if (templateSelectionArmed) {
@@ -414,6 +420,7 @@ Rectangle {
     }
 
     function cancelTemplateTracking() {
+        const shouldStop = ownsTemplateTracking()
         templateSelectionArmed = false
         _templateTrackingStarted = false
         _templateSelectionX = 0
@@ -421,8 +428,13 @@ Rectangle {
         _templateSelectionWidth = 0
         _templateSelectionHeight = 0
         videoPlayer.targetSelectionMode = false
-        if (isCcd)
+        if (shouldStop)
             targetTracker.stopTracking()
+    }
+
+    function ownsTemplateTracking() {
+        return templateSelectionArmed || _templateTrackingStarted
+                || trackingSourceMatches
     }
 
     Component.onCompleted: {
@@ -486,7 +498,7 @@ Rectangle {
 
         onReqDeviationToImg: {
             console.log(root.paneTitle + " 偏差像素请求: (" + frameX + ", " + frameY + ")")
-            if (!root.isCcd)
+            if (!root.isCcd && !root.targetSelectionSupported)
                 root.deviationPixelRequested(frameX, frameY)
         }
 
@@ -504,12 +516,12 @@ Rectangle {
             root._templateSelectionWidth = 0
             root._templateSelectionHeight = 0
             root._templateTrackingStarted = true
-            targetTracker.startTracking(x, y, width, height)
+            targetTracker.startTracking(videoPlayer, x, y, width, height)
         }
 
         onErrorReadingPixel: {
             console.warn(root.paneTitle + " 读取像素失败:", message)
-            if (root.isCcd && root.templateSelectionArmed) {
+            if (root.targetSelectionSupported && root.templateSelectionArmed) {
                 root.templateSelectionArmed = false
                 root._templateSelectionWidth = 0
                 root._templateSelectionHeight = 0
@@ -520,9 +532,19 @@ Rectangle {
     Connections {
         target: targetTracker
         onTrackingChanged: {
-            if (root.isCcd && !targetTracker.tracking) {
+            if (!targetTracker.tracking && root._templateTrackingStarted) {
                 root._templateTrackingStarted = false
                 root.templateSelectionArmed = false
+            }
+        }
+    }
+
+    Connections {
+        target: videoPlayer
+        onTargetSelectionSupportedChanged: {
+            if (!root.targetSelectionSupported
+                    && root.ownsTemplateTracking()) {
+                root.cancelTemplateTracking()
             }
         }
     }
