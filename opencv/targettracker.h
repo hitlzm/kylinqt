@@ -30,8 +30,12 @@ struct TrackConfig
     int maxCoastFrames = 10;
     int lostFrames = 15;
     bool enableMotionGate = true;
-    int motionAssistIntervalFrames = 2;
+    int motionAssistIntervalFrames = 3;
     double motionAssistWeight = 0.70;
+    int nearStationaryProbeSizePx = 96;
+    int nearStationaryTriggerFrames = 2;
+    double nearStationaryMaxDisplacementPx = 1.5;
+    double nearStationaryMaxVelocityPxPerSec = 30.0;
     bool enableGmmInitCheck = false;
 };
 
@@ -72,7 +76,8 @@ Q_DECLARE_METATYPE(TrackResult)
  *   3. 对基准模板和当前模板执行粗到细 SSD 匹配；
  *   4. 低置信度时追加 0.9/1.1 尺度候选；
  *   5. 融合外观、预测位置和局部帧差软评分；
- *   6. 高置信度时修正 Kalman 并按门控更新当前模板。
+ *   6. 跟踪中心近静止时在 N×N 邻域查找运动区域并直接重定中心；
+ *   7. 高置信度时修正 Kalman 并按门控更新当前模板。
  *
  * initialize() 和 process() 都在调用方的工作线程中执行，本类不创建线程。
  * 输入图像必须为 CV_8UC1；非灰度输入会在 initialize() 中拒绝。
@@ -116,6 +121,14 @@ private:
         bool usedRecovery = false;
     };
 
+    struct MotionEvidence
+    {
+        bool valid = false;
+        cv::Point2f center;
+        int changedPixels = 0;
+        float confidence = 0.0f;
+    };
+
     static float normalizeDt(qint64 timestampNs, qint64 previousNs,
                              float previousDt);
     static cv::Rect clampRectToImage(const cv::Rect &rect,
@@ -138,18 +151,20 @@ private:
                                 float searchRadius,
                                 bool usedAnchor) const;
     void prepareMotionMask(const cv::Mat &gray,
-                           const cv::Rect &currentSearchRect);
+                           const cv::Rect &currentSearchRect,
+                           const cv::Rect &motionProbeRect);
     float motionSupportAt(const cv::Point2f &candidateCenter,
                           const cv::Size2f &targetSize) const;
-    bool motionAssistCenter(const cv::Point2f &referenceCenter,
-                            const cv::Size2f &targetSize,
-                            cv::Point2f *assistCenter) const;
+    MotionEvidence motionEvidenceNear(const cv::Point2f &referenceCenter,
+                                      const cv::Size2f &targetSize,
+                                      int probeSizeOverride = -1) const;
     MatchCandidate chooseBestCandidate(const cv::Mat &gray,
                                        const cv::Rect &searchRect,
                                        const cv::Point2f &predictionReference,
                                        float searchRadius,
                                        bool allowMultiScale,
-                                       bool usedRecovery);
+                                       bool usedRecovery,
+                                       const cv::Rect &motionProbeRect);
     void updateCurrentTemplate(const cv::Mat &matchedPatch);
 
     TrackConfig m_config;
@@ -175,6 +190,7 @@ private:
     float m_lastDt = 1.0f / 30.0f;
     int m_coastFrames = 0;
     int m_consecutiveStableFrames = 0;
+    int m_nearStationaryFrames = 0;
     qint64 m_frameCounter = 0;
     int m_templateUpdateFreezeFrames = 0;
 };

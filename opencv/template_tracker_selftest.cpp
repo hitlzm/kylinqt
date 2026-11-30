@@ -45,6 +45,28 @@ void drawSyntheticTarget(cv::Mat &frame, const cv::Rect &target)
                4, cv::Scalar(180), cv::FILLED);
 }
 
+cv::Mat similarStaticBackground()
+{
+    cv::Mat frame(240, 320, CV_8UC1);
+    cv::RNG rng(0x2468);
+    rng.fill(frame, cv::RNG::NORMAL, 96.0, 4.0);
+    cv::rectangle(frame, cv::Rect(24, 36, 84, 10), cv::Scalar(120), 2);
+    cv::rectangle(frame, cv::Rect(205, 54, 70, 16), cv::Scalar(78), 2);
+    cv::circle(frame, cv::Point(138, 102), 7, cv::Scalar(116), 1);
+    cv::line(frame, cv::Point(112, 71), cv::Point(141, 126),
+             cv::Scalar(82), 1);
+    return frame;
+}
+
+void drawSimilarTarget(cv::Mat &frame, const cv::Rect &target)
+{
+    cv::rectangle(frame, target, cv::Scalar(104), cv::FILLED);
+    cv::rectangle(frame, target, cv::Scalar(112), 1);
+    cv::line(frame, cv::Point(target.x + 2, target.y + target.height - 2),
+             cv::Point(target.x + target.width - 2, target.y + 2),
+             cv::Scalar(90), 1);
+}
+
 float centerError(const TrackResult &result, const cv::Rect &target)
 {
     const float expectedX = target.x + target.width * 0.5f;
@@ -217,6 +239,55 @@ void testMotionAssistParametersAndRecentering()
             "motion assist keeps lock center near the moving target");
 }
 
+void testNearStationaryProbeReacquiresAndRecenters()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.motionAssistIntervalFrames = 0;
+    config.nearStationaryTriggerFrames = 2;
+    config.nearStationaryProbeSizePx = 96;
+    tracker.setConfig(config);
+
+    const cv::Rect selectedArea(85, 75, 64, 48);
+    cv::Rect target(96, 94, 10, 10);
+    const cv::Mat background = similarStaticBackground();
+    cv::Mat first = background.clone();
+    drawSimilarTarget(first, target);
+    require(tracker.initialize(first, cv::Rect2f(selectedArea), 0),
+            "near-stationary probe initialization");
+
+    bool sawMotionReacquisition = false;
+    qint64 timestampNs = 0;
+    for (int frameIndex = 1; frameIndex <= 15; ++frameIndex) {
+        target.x = 96 + frameIndex * 2;
+        cv::Mat frame = background.clone();
+        drawSimilarTarget(frame, target);
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+        require(result.status == TrackStatus::Tracking,
+                "similar-background moving target remains tracked");
+
+        if (result.motionAssisted) {
+            sawMotionReacquisition = true;
+            const float expectedX = target.x + target.width * 0.5f;
+            const float expectedY = target.y + target.height * 0.5f;
+            const float boxCenterX =
+                    result.box.x + result.box.width * 0.5f;
+            const float boxCenterY =
+                    result.box.y + result.box.height * 0.5f;
+            require(std::fabs(result.center.x - expectedX) <= 3.0f
+                    && std::fabs(result.center.y - expectedY) <= 3.0f,
+                    "near-stationary probe reacquires moving target center");
+            require(std::fabs(boxCenterX - result.center.x) <= 0.01f
+                    && std::fabs(boxCenterY - result.center.y) <= 0.01f,
+                    "tracking box is centered on the reacquired target");
+        }
+    }
+
+    require(sawMotionReacquisition,
+            "near-stationary motion probe reacquires a similar-color target");
+}
+
 void testInvalidInitialization()
 {
     TargetTracker tracker;
@@ -235,6 +306,7 @@ int main()
     testStationaryTarget();
     testFastCameraJumpRecovery();
     testMotionAssistParametersAndRecentering();
+    testNearStationaryProbeReacquiresAndRecenters();
     testInvalidInitialization();
     std::cout << "template_tracker_selftest: PASS\n";
     return 0;
