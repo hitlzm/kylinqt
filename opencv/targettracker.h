@@ -26,7 +26,7 @@ struct TrackConfig
     double maxVelocityPxPerSec = 1500.0;
     double templateAlpha = 0.10;
     double multiScaleTriggerMargin = 0.10;
-    int templateUpdateStableFrames = 3;
+    int templateUpdateStableFrames = 1;
     int maxCoastFrames = 10;
     int lostFrames = 15;
     bool enableMotionGate = true;
