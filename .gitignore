@@ -5,3 +5,6 @@ docs/
 docx_task/
 .codex-preview/
 .codex/
+build-csrt-release/
+build-csrt-release-mingw/
+build-image-seeker-simulator/
