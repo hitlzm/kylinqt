@@ -26,10 +26,12 @@ struct TrackConfig
     double maxVelocityPxPerSec = 1500.0;
     double templateAlpha = 0.10;
     double multiScaleTriggerMargin = 0.10;
-    int templateUpdateStableFrames = 1;
+    int templateUpdateStableFrames = 3;
     int maxCoastFrames = 10;
     int lostFrames = 15;
     bool enableMotionGate = true;
+    int motionAssistIntervalFrames = 2;
+    double motionAssistWeight = 0.70;
     bool enableGmmInitCheck = false;
 };
 
@@ -56,6 +58,7 @@ struct TrackResult
     qint64 frameTimestampNs = 0;
     qint64 processTimeUs = 0;
     bool templateUpdated = false;
+    bool motionAssisted = false;
 };
 
 Q_DECLARE_METATYPE(TrackResult)
@@ -138,6 +141,9 @@ private:
                            const cv::Rect &currentSearchRect);
     float motionSupportAt(const cv::Point2f &candidateCenter,
                           const cv::Size2f &targetSize) const;
+    bool motionAssistCenter(const cv::Point2f &referenceCenter,
+                            const cv::Size2f &targetSize,
+                            cv::Point2f *assistCenter) const;
     MatchCandidate chooseBestCandidate(const cv::Mat &gray,
                                        const cv::Rect &searchRect,
                                        const cv::Point2f &predictionReference,
@@ -169,6 +175,8 @@ private:
     float m_lastDt = 1.0f / 30.0f;
     int m_coastFrames = 0;
     int m_consecutiveStableFrames = 0;
+    qint64 m_frameCounter = 0;
+    int m_templateUpdateFreezeFrames = 0;
 };
 
 #endif // TARGETTRACKER_H

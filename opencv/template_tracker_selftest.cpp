@@ -31,6 +31,20 @@ cv::Mat syntheticFrame(const cv::Rect &target, int phase, bool drawTarget)
     return frame;
 }
 
+void drawSyntheticTarget(cv::Mat &frame, const cv::Rect &target)
+{
+    cv::rectangle(frame, target, cv::Scalar(18), cv::FILLED);
+    cv::rectangle(frame, target, cv::Scalar(238), 1);
+    cv::line(frame,
+             cv::Point(target.x + 3, target.y + target.height - 4),
+             cv::Point(target.x + target.width - 4, target.y + 3),
+             cv::Scalar(225), 2);
+    cv::circle(frame,
+               cv::Point(target.x + target.width / 2,
+                         target.y + target.height / 2),
+               4, cv::Scalar(180), cv::FILLED);
+}
+
 float centerError(const TrackResult &result, const cv::Rect &target)
 {
     const float expectedX = target.x + target.width * 0.5f;
@@ -166,6 +180,43 @@ void testFastCameraJumpRecovery()
     }
 }
 
+void testMotionAssistParametersAndRecentering()
+{
+    TargetTracker tracker;
+    TrackConfig config = tracker.config();
+    require(config.motionAssistIntervalFrames == 3,
+            "motion assist defaults to every 3 frames");
+    require(std::fabs(config.motionAssistWeight - 0.70) < 1.0e-9,
+            "motion assist default weight is 0.70");
+
+    cv::Rect selectedArea(50, 40, 64, 48);
+    cv::Rect car(60, 58, 8, 8);
+    const cv::Mat background = syntheticFrame(car, 70, false);
+    cv::Mat first = background.clone();
+    drawSyntheticTarget(first, car);
+    require(tracker.initialize(first, cv::Rect2f(selectedArea), 0),
+            "motion-assist initialization");
+
+    bool sawAssist = false;
+    float latestCenterX = selectedArea.x + selectedArea.width * 0.5f;
+    for (int frameIndex = 1; frameIndex <= 9; ++frameIndex) {
+        car.x = 60 + frameIndex * 2;
+        cv::Mat frame = background.clone();
+        drawSyntheticTarget(frame, car);
+        const TrackResult result = tracker.process(
+                    frame, static_cast<qint64>(frameIndex) * 33333333);
+        require(result.status == TrackStatus::Tracking,
+                "slow inner-box target remains tracked");
+        sawAssist = sawAssist || result.motionAssisted;
+        latestCenterX = result.center.x;
+    }
+
+    require(sawAssist, "motion assist executes on its configured interval");
+    const float carCenterX = car.x + car.width * 0.5f;
+    require(std::fabs(latestCenterX - carCenterX) <= 8.0f,
+            "motion assist keeps lock center near the moving target");
+}
+
 void testInvalidInitialization()
 {
     TargetTracker tracker;
@@ -183,6 +234,7 @@ int main()
     testMovingTarget();
     testStationaryTarget();
     testFastCameraJumpRecovery();
+    testMotionAssistParametersAndRecentering();
     testInvalidInitialization();
     std::cout << "template_tracker_selftest: PASS\n";
     return 0;

@@ -13,6 +13,8 @@ constexpr float kMaxDtSec = 1.0f / 4.0f;
 constexpr float kDefaultDtSec = 1.0f / 30.0f;
 constexpr float kEpsilon = 1.0e-6f;
 constexpr float kMotionNeutral = 0.5f;
+constexpr int kMotionAssistMaxShiftPx = 16;
+constexpr int kMotionAssistUpdateFreezeFrames = 4;
 
 float clamp01(float value)
 {
@@ -68,6 +70,10 @@ void TargetTracker::setConfig(const TrackConfig &config)
                 0.0, m_config.multiScaleTriggerMargin);
     m_config.templateUpdateStableFrames = std::max(
                 1, m_config.templateUpdateStableFrames);
+    m_config.motionAssistIntervalFrames = std::max(
+                0, m_config.motionAssistIntervalFrames);
+    m_config.motionAssistWeight = clamp01(
+                static_cast<float>(m_config.motionAssistWeight));
     m_config.maxCoastFrames = std::max(1, m_config.maxCoastFrames);
     m_config.lostFrames = std::max(m_config.maxCoastFrames,
                                    m_config.lostFrames);
@@ -105,6 +111,8 @@ void TargetTracker::reset()
     m_lastDt = kDefaultDtSec;
     m_coastFrames = 0;
     m_consecutiveStableFrames = 0;
+    m_frameCounter = 0;
+    m_templateUpdateFreezeFrames = 0;
 }
 
 bool TargetTracker::initialize(const cv::Mat &gray,
@@ -198,6 +206,11 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         return result;
     }
 
+    ++m_frameCounter;
+    if (m_templateUpdateFreezeFrames > 0) {
+        --m_templateUpdateFreezeFrames;
+    }
+
     const float dt = normalizeDt(timestampNs, m_lastTimestampNs, m_lastDt);
     configureKalman(dt);
     cv::Mat predicted = m_kalman.predict();
@@ -235,6 +248,78 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                 && candidate.anchorConfirmation
                    >= m_config.minAnchorConfirmation;
     };
+
+    bool usedMotionAssist = false;
+    if (m_config.enableMotionGate
+            && m_config.motionAssistIntervalFrames > 0
+            && m_hasLastAcceptedCenter
+            && m_frameCounter
+               % m_config.motionAssistIntervalFrames == 0) {
+        cv::Point2f motionCenter;
+        if (motionAssistCenter(m_lastAcceptedCenter,
+                               m_targetSize, &motionCenter)) {
+            const cv::Point2f fusedCenter(
+                        static_cast<float>(
+                            (1.0 - m_config.motionAssistWeight)
+                            * m_lastAcceptedCenter.x
+                            + m_config.motionAssistWeight * motionCenter.x),
+                        static_cast<float>(
+                            (1.0 - m_config.motionAssistWeight)
+                            * m_lastAcceptedCenter.y
+                            + m_config.motionAssistWeight * motionCenter.y));
+            if (cv::norm(fusedCenter - m_lastAcceptedCenter) > 0.75f) {
+                const int assistRadius = clampInt(
+                            cvRound(std::max(m_targetSize.width,
+                                             m_targetSize.height) * 0.35f),
+                            m_config.minSearchMarginPx, 16);
+                const cv::Rect assistSearchRect =
+                        dynamicSearchRect(fusedCenter, dt, assistRadius);
+                MatchCandidate assisted = chooseBestCandidate(
+                            gray, assistSearchRect, fusedCenter,
+                            static_cast<float>(assistRadius),
+                            false, false);
+                if (isAccepted(assisted)
+                        && (!isAccepted(best)
+                            || assisted.confidence + 0.05f
+                               >= best.confidence
+                            || assisted.anchorConfirmation
+                               > best.anchorConfirmation + 0.03f)) {
+                    best = assisted;
+                    searchRect = assistSearchRect;
+                }
+
+                if (isAccepted(best)) {
+                    const cv::Point2f templateCenter(
+                                best.targetBox.x
+                                + best.targetBox.width * 0.5f,
+                                best.targetBox.y
+                                + best.targetBox.height * 0.5f);
+                    const cv::Point2f adjustedCenter(
+                                static_cast<float>(
+                                    (1.0 - m_config.motionAssistWeight)
+                                    * templateCenter.x
+                                    + m_config.motionAssistWeight
+                                    * motionCenter.x),
+                                static_cast<float>(
+                                    (1.0 - m_config.motionAssistWeight)
+                                    * templateCenter.y
+                                    + m_config.motionAssistWeight
+                                    * motionCenter.y));
+                    if (cv::norm(adjustedCenter - templateCenter) > 0.75f) {
+                        best.targetBox = targetBoxAt(
+                                    adjustedCenter,
+                                    cv::Size2f(best.targetBox.width,
+                                               best.targetBox.height));
+                        usedMotionAssist = true;
+                    }
+                }
+                if (usedMotionAssist) {
+                    m_templateUpdateFreezeFrames =
+                            kMotionAssistUpdateFreezeFrames;
+                }
+            }
+        }
+    }
 
     // 快速摇镜时目标可能在单帧内跳出常规搜索窗。仅在正常搜索未通过
     // 验收时扩大搜索，并同时尝试“Kalman 预测中心”和“上次确认中心”，
@@ -363,13 +448,16 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         result.motionSupport = best.motionSupport;
         result.appearance = best.appearance;
         result.anchorScore = best.anchorConfirmation;
+        result.motionAssisted = usedMotionAssist;
         result.currentScore = templateSimilarity(
                     m_currentTemplate, best.patchRect.size().width
                     ? gray(best.patchRect) : m_currentTemplate);
 
         if (!wasCoasting
                 && !usedRecoverySearch
+                && !usedMotionAssist
                 && !rapidCameraJump
+                && m_templateUpdateFreezeFrames == 0
                 && best.confidence >= m_config.updateConfidence
                 && best.anchorConfirmation
                    >= m_config.updateAnchorConfirmation
@@ -755,9 +843,13 @@ void TargetTracker::prepareMotionMask(const cv::Mat &gray,
         return;
     }
 
-    cv::adaptiveThreshold(difference, m_motionMask, 255,
+    cv::Mat adaptiveMask;
+    cv::adaptiveThreshold(difference, adaptiveMask, 255,
                           cv::ADAPTIVE_THRESH_GAUSSIAN_C,
-                          cv::THRESH_BINARY, 9, 3.0);
+                          cv::THRESH_BINARY, 9, 0.0);
+    cv::Mat noiseFloorMask;
+    cv::threshold(difference, noiseFloorMask, 6, 255, cv::THRESH_BINARY);
+    cv::bitwise_and(adaptiveMask, noiseFloorMask, m_motionMask);
     const cv::Mat kernel = cv::getStructuringElement(
                 cv::MORPH_RECT, cv::Size(3, 3));
     cv::dilate(m_motionMask, m_motionMask, kernel);
@@ -797,6 +889,74 @@ float TargetTracker::motionSupportAt(const cv::Point2f &candidateCenter,
     const int intersection = cv::countNonZero(m_motionMask(localTarget));
     return clamp01(static_cast<float>(intersection)
                    / static_cast<float>(targetRect.area()));
+}
+
+bool TargetTracker::motionAssistCenter(
+        const cv::Point2f &referenceCenter,
+        const cv::Size2f &targetSize,
+        cv::Point2f *assistCenter) const
+{
+    if (!assistCenter || !m_hasMotionMask || m_motionMask.empty()
+            || m_motionUnionRect.empty()) {
+        return false;
+    }
+
+    const int movingPixels = cv::countNonZero(m_motionMask);
+    if (movingPixels < 4
+            || movingPixels
+               > static_cast<int>(m_motionUnionRect.area() * 0.40)) {
+        return false;
+    }
+
+    const float maxTargetDimension = std::max(targetSize.width,
+                                               targetSize.height);
+    const int referenceRadius = std::max(
+                12, cvRound(maxTargetDimension * 0.75f));
+    cv::Rect assistRect(
+                cvRound(referenceCenter.x) - referenceRadius,
+                cvRound(referenceCenter.y) - referenceRadius,
+                referenceRadius * 2 + 1,
+                referenceRadius * 2 + 1);
+    assistRect &= m_motionUnionRect;
+    if (assistRect.width < 3 || assistRect.height < 3) {
+        return false;
+    }
+
+    const cv::Rect localAssistRect(
+                assistRect.x - m_motionUnionRect.x,
+                assistRect.y - m_motionUnionRect.y,
+                assistRect.width,
+                assistRect.height);
+    const cv::Mat localMask = m_motionMask(localAssistRect);
+    std::vector<cv::Point> points;
+    cv::findNonZero(localMask, points);
+    const float targetArea = std::max(
+                1.0f, targetSize.width * targetSize.height);
+    if (points.size() < static_cast<size_t>(
+                std::max(4.0f, std::min(32.0f, targetArea * 0.03f)))) {
+        return false;
+    }
+
+    const cv::Rect movingBounds = cv::boundingRect(points);
+    if (movingBounds.width > targetSize.width * 2.4f
+            || movingBounds.height > targetSize.height * 2.4f) {
+        return false;
+    }
+
+    const cv::Point2f candidate(
+                assistRect.x + movingBounds.x
+                + movingBounds.width * 0.5f,
+                assistRect.y + movingBounds.y
+                + movingBounds.height * 0.5f);
+    const float allowedShift = std::max(
+                static_cast<float>(kMotionAssistMaxShiftPx),
+                maxTargetDimension * 0.60f);
+    if (cv::norm(candidate - referenceCenter) > allowedShift) {
+        return false;
+    }
+
+    *assistCenter = candidate;
+    return true;
 }
 
 TargetTracker::MatchCandidate TargetTracker::chooseBestCandidate(
