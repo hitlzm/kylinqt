@@ -39,6 +39,7 @@
 #include <atomic>
 #include "onnxyolov5detector.h"
 #include "pixelkalmantracker.h"
+#include "targettracker.h"
 
 class VlcVideoItem;  // 前向声明
 
@@ -79,6 +80,10 @@ public:
 
     void setDrawBoxes(bool draw) { m_drawBoxes = draw; }
     void setTrackSingleTarget(bool v) { m_trackSingleTarget = v; }
+    void setTemplateTrackConfig(const TrackConfig &config)
+    {
+        m_templateTracker.setConfig(config);
+    }
     void setBoxColor(int b, int g, int r) {
         m_boxColor = cv::Scalar(b, g, r);
     }
@@ -107,6 +112,11 @@ public slots:
     void processFrame();
     void stop();
     void setInferenceEnabled(bool enabled);
+    void startTemplateTracking(int centerX,
+                               int centerY,
+                               int boxWidth,
+                               int boxHeight);
+    void stopTemplateTracking();
     // 这里槽函数监听外引导源切换为CCD相机时，以固定时间间隔发送角度信息给转台线程
     // void CCDguide(){
     //     //如果为外引导模式，且外引导源为CCD相机
@@ -132,6 +142,7 @@ signals:
     void frameReady(const QImage &frame);
     void detectionsReady(const std::vector<OnnxDetection> &detections);
     void targetCenterChanged(int centerX, int centerY);  // 卡尔曼滤波后的目标中心坐标
+    void templateTracked(const TrackResult &result);
     void errorOccurred(const QString &msg);
     void finished();
 
@@ -139,6 +150,8 @@ private:
     void applyImageProcessing(cv::Mat &frame);
     void drawDetections(cv::Mat &frame,
                         const std::vector<OnnxDetection> &detections);
+    void drawTemplateTrack(cv::Mat &frame, const TrackResult &result);
+    void publishTemplateTrack(const TrackResult &result);
 
     OnnxYoloV5Detector m_detector;
     VlcVideoItem *m_videoSource = nullptr;   // 外部 VlcVideoItem（拉流+显示）
@@ -174,6 +187,16 @@ private:
     QElapsedTimer m_kalmanTimer;
     bool m_kalmanFirstFrame = true;
     int  m_gateRejectStreak = 0;      // 连续“检测全部被门限拒绝”的帧数
+
+    // ── 手动框选局部模板跟踪 ──
+    TargetTracker m_templateTracker;
+    bool m_templateTrackingActive = false;
+    bool m_templateTrackRequestPending = false;
+    int m_templateRequestCenterX = -1;
+    int m_templateRequestCenterY = -1;
+    int m_templateRequestWidth = 0;
+    int m_templateRequestHeight = 0;
+    QElapsedTimer m_templateTimestamp;
 
     // 图像分辨率与视场角（视场角随广角/远焦切换更新）
     // int   m_imageWidth  = 1920;

@@ -133,6 +133,10 @@ else()
       ${ONNXRUNTIME_DETECTOR_SOURCE}
       opencv/onnxyolov5detector.h
       opencv/streamprocessor.cpp
+      opencv/targettracker.cpp
+      opencv/targettracker.h
+      opencv/targettrackingcontroller.cpp
+      opencv/targettrackingcontroller.h
       opencv/pixelkalmantracker.cpp 
       opencv/cvconvert.h
       record/DataRecorder.cpp
@@ -207,6 +211,21 @@ if(KYLINQT_BUILD_SELFTESTS)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME video_display_geometry_selftest
              COMMAND kylinqt_video_display_geometry_selftest)
+
+    add_executable(kylinqt_template_tracker_selftest
+        opencv/template_tracker_selftest.cpp
+        opencv/targettracker.cpp
+    )
+    target_include_directories(kylinqt_template_tracker_selftest
+        PRIVATE
+          ${CMAKE_CURRENT_SOURCE_DIR}
+          ${OpenCV_INCLUDE_DIRS}
+    )
+    target_link_libraries(kylinqt_template_tracker_selftest
+        PRIVATE Qt5::Core ${OpenCV_LIBS}
+    )
+    add_test(NAME template_tracker_selftest
+             COMMAND kylinqt_template_tracker_selftest)
 endif()
 
 # ── 视频接收侧延迟探针（utils/videolatencyprobe.*）─────────────────────

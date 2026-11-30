@@ -19,6 +19,14 @@ Rectangle {
     property string playerObjectName: ""
     property bool magnifierVisible: false
     property bool showHeader: true
+    property bool templateSelectionArmed: false
+    readonly property bool templateTrackingActive:
+        isCcd && targetTracker.tracking
+    property real _templateSelectionX: 0
+    property real _templateSelectionY: 0
+    property real _templateSelectionWidth: 0
+    property real _templateSelectionHeight: 0
+    property bool _templateTrackingStarted: false
 
     readonly property var videoPlayerItem: videoPlayer
     readonly property bool streamConnected: _connected && !_stopped
@@ -43,12 +51,19 @@ Rectangle {
     property real _lastVideoFrameAt: 0
     readonly property int _streamStallTimeoutMs: 3000
 
-    // CPU 回读仅服务 CCD 外引导推理，导引头始终直接使用 GPU 纹理显示。
-    property bool cpuFrameConsumer: ccdInferenceActive
+    // CPU 回读服务 CCD 外引导推理或手动框选模板跟踪；
+    // 导引头仍直接使用 GPU 纹理显示。
+    property bool cpuFrameConsumer:
+        ccdInferenceActive || _templateTrackingStarted || templateSelectionArmed
     onCpuFrameConsumerChanged: videoPlayer.setCpuFrameConsumer(cpuFrameConsumer)
+    onTemplateSelectionArmedChanged:
+        videoPlayer.targetSelectionMode = templateSelectionArmed
     onStreamConnectedChanged: {
-        if (isCcd)
+        if (isCcd) {
             ccdData.setVideoStreamConnected(streamConnected)
+            if (!streamConnected)
+                cancelTemplateTracking()
+        }
     }
 
     // ========== 标题和连接状态 ==========
@@ -122,6 +137,50 @@ Rectangle {
         anchors.bottomMargin: 2
     }
 
+    // 拖动过程中显示真实控件坐标下的框选矩形。框选完成后的跟踪框
+    // 由 StreamProcessor 绘入处理帧，避免旋转/裁剪后与图像坐标不一致。
+    Item {
+        anchors.fill: videoPlayer
+        clip: true
+        visible: root.isCcd
+        z: 1
+
+        Rectangle {
+            visible: root.templateSelectionArmed
+                     && root._templateSelectionWidth > 0
+                     && root._templateSelectionHeight > 0
+            x: root._templateSelectionX
+            y: root._templateSelectionY
+            width: root._templateSelectionWidth
+            height: root._templateSelectionHeight
+            color: "transparent"
+            border.color: "#00E676"
+            border.width: 2
+            antialiasing: true
+        }
+
+        Rectangle {
+            visible: root.templateTrackingActive
+            anchors.left: parent.left
+            anchors.bottom: parent.bottom
+            anchors.margins: 6
+            width: trackingStatusText.implicitWidth + 12
+            height: trackingStatusText.implicitHeight + 6
+            color: "#99000000"
+            radius: 3
+
+            Text {
+                id: trackingStatusText
+                anchors.centerIn: parent
+                color: targetTracker.status === 3 ? "#FFB74D"
+                     : (targetTracker.status === 4 ? "#EF5350" : "#69F0AE")
+                font.pixelSize: 11
+                text: "模板跟踪: " + targetTracker.statusText
+                      + "  " + (targetTracker.confidence * 100).toFixed(0) + "%"
+            }
+        }
+    }
+
     Rectangle {
         id: stopOverlay
         anchors.fill: videoBorder
@@ -184,6 +243,17 @@ Rectangle {
         }
 
         CusButton_Blue {
+            visible: root.isCcd
+            text: root.templateSelectionArmed
+                  ? "拖动框选..."
+                  : (targetTracker.tracking ? "重新框选" : "框选目标")
+            enabled: root.streamConnected
+            Layout.fillWidth: true
+            Layout.preferredHeight: 40
+            onClicked: root.beginTemplateSelection()
+        }
+
+        CusButton_Blue {
             text: root.magnifierVisible ? "关闭放大" : "🔍 放大"
             Layout.fillWidth: true
             Layout.preferredHeight: 40
@@ -243,6 +313,8 @@ Rectangle {
         _connected = false
         _stopped = false
         _isPlaying = false
+        if (isCcd)
+            cancelTemplateTracking()
         videoPlayer.ccdSource = isCcd
         videoPlayer.stop()
         // 相同 URL 重连时先清空，确保 mpv 强制重新加载。
@@ -262,6 +334,8 @@ Rectangle {
         _connected = false
         _stopped = true
         _isPlaying = false
+        if (isCcd)
+            cancelTemplateTracking()
         stopOverlay.visible = true
     }
 
@@ -270,6 +344,8 @@ Rectangle {
         _connected = false
         _stopped = false
         _isPlaying = false
+        if (isCcd)
+            cancelTemplateTracking()
         stopOverlay.visible = true
         if (_retrying)
             return
@@ -312,6 +388,41 @@ Rectangle {
         _lastWatchdogFrameSerial = videoPlayer.renderedFrameSerial()
         _lastVideoFrameAt = Date.now()
         streamWatchdog.restart()
+    }
+
+    function beginTemplateSelection() {
+        if (!isCcd || !streamConnected)
+            return
+
+        if (templateSelectionArmed) {
+            templateSelectionArmed = false
+            _templateSelectionX = 0
+            _templateSelectionY = 0
+            _templateSelectionWidth = 0
+            _templateSelectionHeight = 0
+            return
+        }
+
+        if (_templateTrackingStarted)
+            targetTracker.stopTracking()
+        _templateTrackingStarted = false
+        _templateSelectionX = 0
+        _templateSelectionY = 0
+        _templateSelectionWidth = 0
+        _templateSelectionHeight = 0
+        templateSelectionArmed = true
+    }
+
+    function cancelTemplateTracking() {
+        templateSelectionArmed = false
+        _templateTrackingStarted = false
+        _templateSelectionX = 0
+        _templateSelectionY = 0
+        _templateSelectionWidth = 0
+        _templateSelectionHeight = 0
+        videoPlayer.targetSelectionMode = false
+        if (isCcd)
+            targetTracker.stopTracking()
     }
 
     Component.onCompleted: {
@@ -379,8 +490,40 @@ Rectangle {
                 root.deviationPixelRequested(frameX, frameY)
         }
 
+        onTargetSelectionChanged: {
+            root._templateSelectionX = x
+            root._templateSelectionY = y
+            root._templateSelectionWidth = width
+            root._templateSelectionHeight = height
+        }
+
+        onTargetSelectionCompleted: {
+            root.templateSelectionArmed = false
+            root._templateSelectionX = 0
+            root._templateSelectionY = 0
+            root._templateSelectionWidth = 0
+            root._templateSelectionHeight = 0
+            root._templateTrackingStarted = true
+            targetTracker.startTracking(x, y, width, height)
+        }
+
         onErrorReadingPixel: {
             console.warn(root.paneTitle + " 读取像素失败:", message)
+            if (root.isCcd && root.templateSelectionArmed) {
+                root.templateSelectionArmed = false
+                root._templateSelectionWidth = 0
+                root._templateSelectionHeight = 0
+            }
+        }
+    }
+
+    Connections {
+        target: targetTracker
+        onTrackingChanged: {
+            if (root.isCcd && !targetTracker.tracking) {
+                root._templateTrackingStarted = false
+                root.templateSelectionArmed = false
+            }
         }
     }
 }

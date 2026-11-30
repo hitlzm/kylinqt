@@ -1,0 +1,775 @@
+#include "targettracker.h"
+
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <cmath>
+
+namespace {
+
+constexpr float kMinDtSec = 1.0f / 120.0f;
+constexpr float kMaxDtSec = 1.0f / 4.0f;
+constexpr float kDefaultDtSec = 1.0f / 30.0f;
+constexpr float kEpsilon = 1.0e-6f;
+constexpr float kMotionNeutral = 0.5f;
+
+float clamp01(float value)
+{
+    return std::max(0.0f, std::min(1.0f, value));
+}
+
+int clampInt(int value, int minimum, int maximum)
+{
+    return std::max(minimum, std::min(value, maximum));
+}
+
+bool isFinitePositive(float value)
+{
+    return std::isfinite(value) && value > 0.0f;
+}
+
+} // namespace
+
+TargetTracker::TargetTracker()
+{
+    reset();
+}
+
+void TargetTracker::setConfig(const TrackConfig &config)
+{
+    m_config = config;
+    m_config.minTargetSizePx = std::max(2, m_config.minTargetSizePx);
+    m_config.templateContextPx = std::max(0, m_config.templateContextPx);
+    m_config.coarseRadiusPx = std::max(0, m_config.coarseRadiusPx);
+    m_config.minSearchMarginPx = std::max(0, m_config.minSearchMarginPx);
+    m_config.maxSearchMarginPx = std::max(m_config.minSearchMarginPx,
+                                          m_config.maxSearchMarginPx);
+    m_config.acceptConfidence = clamp01(
+                static_cast<float>(m_config.acceptConfidence));
+    m_config.updateConfidence = clamp01(
+                static_cast<float>(m_config.updateConfidence));
+    m_config.minAppearance = clamp01(
+                static_cast<float>(m_config.minAppearance));
+    m_config.templateAlpha = clamp01(
+                static_cast<float>(m_config.templateAlpha));
+    m_config.multiScaleTriggerMargin = std::max(
+                0.0, m_config.multiScaleTriggerMargin);
+    m_config.maxCoastFrames = std::max(1, m_config.maxCoastFrames);
+    m_config.lostFrames = std::max(m_config.maxCoastFrames,
+                                   m_config.lostFrames);
+}
+
+const char *TargetTracker::statusName(TrackStatus status)
+{
+    switch (status) {
+    case TrackStatus::Idle: return "Idle";
+    case TrackStatus::Initializing: return "Initializing";
+    case TrackStatus::Tracking: return "Tracking";
+    case TrackStatus::Coasting: return "Coasting";
+    case TrackStatus::Lost: return "Lost";
+    }
+    return "Unknown";
+}
+
+void TargetTracker::reset()
+{
+    m_status = TrackStatus::Idle;
+    m_kalmanReady = false;
+    m_anchorTemplate.release();
+    m_currentTemplate.release();
+    m_previousGray.release();
+    m_selectedBox = cv::Rect2f();
+    m_targetSize = cv::Size2f();
+    m_templateOffsetFromCenter = cv::Point2f();
+    m_previousSearchRect = cv::Rect();
+    m_motionMask.release();
+    m_motionUnionRect = cv::Rect();
+    m_hasMotionMask = false;
+    m_lastAcceptedCenter = cv::Point2f();
+    m_hasLastAcceptedCenter = false;
+    m_lastTimestampNs = 0;
+    m_lastDt = kDefaultDtSec;
+    m_coastFrames = 0;
+    m_consecutiveStableFrames = 0;
+}
+
+bool TargetTracker::initialize(const cv::Mat &gray,
+                               const cv::Rect2f &selectedBox,
+                               qint64 timestampNs)
+{
+    reset();
+
+    if (gray.empty() || gray.type() != CV_8UC1) {
+        return false;
+    }
+
+    cv::Rect selected(
+                cvRound(selectedBox.x),
+                cvRound(selectedBox.y),
+                cvRound(selectedBox.width),
+                cvRound(selectedBox.height));
+    selected = clampRectToImage(selected, gray.size());
+    if (selected.width < m_config.minTargetSizePx
+            || selected.height < m_config.minTargetSizePx) {
+        return false;
+    }
+
+    m_status = TrackStatus::Initializing;
+    m_selectedBox = cv::Rect2f(selected);
+    m_targetSize = cv::Size2f(static_cast<float>(selected.width),
+                              static_cast<float>(selected.height));
+
+    const cv::Point2f targetCenter(
+                m_selectedBox.x + m_selectedBox.width * 0.5f,
+                m_selectedBox.y + m_selectedBox.height * 0.5f);
+
+    // 小目标保留少量背景上下文，避免只有几个像素时模板过于退化。
+    const int context = m_config.templateContextPx;
+    cv::Rect templateRect(selected.x - context,
+                          selected.y - context,
+                          selected.width + context * 2,
+                          selected.height + context * 2);
+    if (templateRect.width < 8 || templateRect.height < 8) {
+        const int addW = std::max(0, 8 - templateRect.width);
+        const int addH = std::max(0, 8 - templateRect.height);
+        templateRect.x -= (addW + 1) / 2;
+        templateRect.y -= (addH + 1) / 2;
+        templateRect.width += addW;
+        templateRect.height += addH;
+    }
+    templateRect = clampRectToImage(templateRect, gray.size());
+    if (templateRect.width < 4 || templateRect.height < 4) {
+        reset();
+        return false;
+    }
+
+    m_anchorTemplate = gray(templateRect).clone();
+    m_currentTemplate = m_anchorTemplate.clone();
+    m_templateOffsetFromCenter = cv::Point2f(
+                templateRect.x + templateRect.width * 0.5f - targetCenter.x,
+                templateRect.y + templateRect.height * 0.5f - targetCenter.y);
+
+    m_previousGray = gray.clone();
+    m_lastTimestampNs = timestampNs;
+    m_lastDt = kDefaultDtSec;
+    resetKalman(targetCenter);
+    m_lastAcceptedCenter = targetCenter;
+    m_hasLastAcceptedCenter = true;
+    m_status = TrackStatus::Tracking;
+    return true;
+}
+
+TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
+{
+    TrackResult result;
+    result.status = m_status;
+    result.frameTimestampNs = timestampNs;
+
+    cv::TickMeter timer;
+    timer.start();
+
+    if (gray.empty() || gray.type() != CV_8UC1
+            || !m_kalmanReady || m_anchorTemplate.empty()) {
+        m_status = m_anchorTemplate.empty()
+                ? TrackStatus::Idle
+                : TrackStatus::Lost;
+        result.status = m_status;
+        result.processTimeUs = static_cast<qint64>(timer.getTimeMicro());
+        return result;
+    }
+
+    if (m_status == TrackStatus::Lost) {
+        result.status = m_status;
+        result.processTimeUs = static_cast<qint64>(timer.getTimeMicro());
+        return result;
+    }
+
+    const float dt = normalizeDt(timestampNs, m_lastTimestampNs, m_lastDt);
+    configureKalman(dt);
+    cv::Mat predicted = m_kalman.predict();
+    const cv::Point2f predictedCenter(predicted.at<float>(0),
+                                      predicted.at<float>(1));
+
+    const float predictedSpeed = std::max(
+                std::fabs(m_kalman.statePost.at<float>(2)),
+                std::fabs(m_kalman.statePost.at<float>(3)));
+    const int baseMargin = clampInt(
+                cvRound(0.25f * std::max(m_targetSize.width,
+                                         m_targetSize.height)), 4, 16);
+    int searchRadius = clampInt(
+                cvRound(2.0f * predictedSpeed * dt + baseMargin),
+                m_config.minSearchMarginPx,
+                m_config.maxSearchMarginPx);
+    if (m_coastFrames > 0) {
+        searchRadius = clampInt(cvRound(searchRadius * 1.5f),
+                                m_config.minSearchMarginPx,
+                                m_config.maxSearchMarginPx);
+    }
+
+    const cv::Rect searchRect = dynamicSearchRect(predictedCenter, dt);
+    const bool wasCoasting = m_coastFrames > 0;
+    MatchCandidate best = chooseBestCandidate(
+                gray, searchRect, predictedCenter,
+                static_cast<float>(searchRadius),
+                wasCoasting || m_status == TrackStatus::Coasting);
+
+    if (best.valid
+            && best.confidence >= m_config.acceptConfidence
+            && best.appearance >= m_config.minAppearance) {
+        cv::Mat measurement = (cv::Mat_<float>(2, 1)
+                               << best.targetBox.x + best.targetBox.width * 0.5f,
+                                  best.targetBox.y + best.targetBox.height * 0.5f);
+        cv::Mat corrected = m_kalman.correct(measurement);
+
+        m_status = TrackStatus::Tracking;
+        ++m_consecutiveStableFrames;
+        m_coastFrames = 0;
+
+        const cv::Point2f filteredCenter(corrected.at<float>(0),
+                                         corrected.at<float>(1));
+        const cv::Point2f measurementCenter(
+                    best.targetBox.x + best.targetBox.width * 0.5f,
+                    best.targetBox.y + best.targetBox.height * 0.5f);
+
+        // 初始几帧没有可靠速度先验，只靠 Kalman 会在匀速目标启动时
+        // 产生明显滞后。用相邻匹配中心估计速度，并短时增加测量权重；
+        // Kalman 仍负责搜索预测、惯性外推和协方差更新。
+        if (m_hasLastAcceptedCenter && dt > 0.0f) {
+            const cv::Point2f measuredVelocity(
+                        (measurementCenter.x - m_lastAcceptedCenter.x) / dt,
+                        (measurementCenter.y - m_lastAcceptedCenter.y) / dt);
+            const float velocityBlend = m_consecutiveStableFrames <= 6
+                    ? 0.65f : 0.30f;
+            cv::Point2f velocity(corrected.at<float>(2),
+                                 corrected.at<float>(3));
+            velocity.x = (1.0f - velocityBlend) * velocity.x
+                    + velocityBlend * measuredVelocity.x;
+            velocity.y = (1.0f - velocityBlend) * velocity.y
+                    + velocityBlend * measuredVelocity.y;
+            m_kalman.statePost.at<float>(2) = velocity.x;
+            m_kalman.statePost.at<float>(3) = velocity.y;
+        }
+        m_lastAcceptedCenter = measurementCenter;
+        m_hasLastAcceptedCenter = true;
+
+        const float positionBlend = m_consecutiveStableFrames <= 6
+                ? 0.70f : 0.45f;
+        result.center.x = (1.0f - positionBlend) * filteredCenter.x
+                + positionBlend * measurementCenter.x;
+        result.center.y = (1.0f - positionBlend) * filteredCenter.y
+                + positionBlend * measurementCenter.y;
+        result.velocity = cv::Point2f(
+                    m_kalman.statePost.at<float>(2),
+                    m_kalman.statePost.at<float>(3));
+        result.box = targetBoxAt(
+                    result.center,
+                    cv::Size2f(m_targetSize.width * best.scale,
+                               m_targetSize.height * best.scale));
+        result.confidence = best.confidence;
+        result.motionSupport = best.motionSupport;
+        result.appearance = best.appearance;
+        result.anchorScore = templateSimilarity(
+                    m_anchorTemplate, best.patchRect.size().width
+                    ? gray(best.patchRect) : m_anchorTemplate);
+        result.currentScore = templateSimilarity(
+                    m_currentTemplate, best.patchRect.size().width
+                    ? gray(best.patchRect) : m_currentTemplate);
+
+        if (!wasCoasting
+                && best.confidence >= m_config.updateConfidence
+                && (!m_config.enableMotionGate
+                    || best.motionSupport >= 0.15f)
+                && best.patchRect.width > 0
+                && best.patchRect.height > 0) {
+            updateCurrentTemplate(gray(best.patchRect));
+            result.templateUpdated = true;
+        }
+    } else {
+        ++m_coastFrames;
+        if (m_coastFrames > m_config.maxCoastFrames) {
+            m_status = TrackStatus::Lost;
+            result.status = m_status;
+            result.center = predictedCenter;
+            result.velocity = cv::Point2f(m_kalman.statePost.at<float>(2),
+                                          m_kalman.statePost.at<float>(3));
+            result.box = targetBoxAt(predictedCenter, m_targetSize);
+            result.confidence = best.valid ? best.confidence : 0.0f;
+            result.motionSupport = best.valid
+                    ? best.motionSupport : kMotionNeutral;
+            result.appearance = best.valid ? best.appearance : 0.0f;
+            result.processTimeUs = static_cast<qint64>(timer.getTimeMicro());
+            m_previousGray = gray.clone();
+            m_previousSearchRect = searchRect;
+            m_lastTimestampNs = timestampNs;
+            m_lastDt = dt;
+            return result;
+        }
+
+        m_status = TrackStatus::Coasting;
+        result.center = predictedCenter;
+        result.velocity = cv::Point2f(m_kalman.statePost.at<float>(2),
+                                      m_kalman.statePost.at<float>(3));
+        result.box = targetBoxAt(predictedCenter, m_targetSize);
+        result.confidence = best.valid ? best.confidence : 0.0f;
+        result.motionSupport = best.valid
+                ? best.motionSupport : kMotionNeutral;
+        result.appearance = best.valid ? best.appearance : 0.0f;
+        m_consecutiveStableFrames = 0;
+    }
+
+    m_previousGray = gray.clone();
+    m_previousSearchRect = searchRect;
+    m_lastTimestampNs = timestampNs;
+    m_lastDt = dt;
+    result.status = m_status;
+    result.processTimeUs = static_cast<qint64>(timer.getTimeMicro());
+    return result;
+}
+
+float TargetTracker::normalizeDt(qint64 timestampNs,
+                                 qint64 previousNs,
+                                 float previousDt)
+{
+    if (timestampNs <= previousNs || previousNs <= 0) {
+        return isFinitePositive(previousDt) ? previousDt : kDefaultDtSec;
+    }
+
+    const float dt = static_cast<float>(
+                static_cast<double>(timestampNs - previousNs) / 1.0e9);
+    if (!std::isfinite(dt)) {
+        return isFinitePositive(previousDt) ? previousDt : kDefaultDtSec;
+    }
+    return std::max(kMinDtSec, std::min(kMaxDtSec, dt));
+}
+
+cv::Rect TargetTracker::clampRectToImage(const cv::Rect &rect,
+                                         const cv::Size &imageSize)
+{
+    const int left = clampInt(rect.x, 0, std::max(0, imageSize.width - 1));
+    const int top = clampInt(rect.y, 0, std::max(0, imageSize.height - 1));
+    const int right = clampInt(rect.x + rect.width,
+                               left + 1, imageSize.width);
+    const int bottom = clampInt(rect.y + rect.height,
+                                top + 1, imageSize.height);
+    return cv::Rect(left, top, right - left, bottom - top);
+}
+
+cv::Rect2f TargetTracker::targetBoxAt(const cv::Point2f &center,
+                                      const cv::Size2f &size)
+{
+    return cv::Rect2f(center.x - size.width * 0.5f,
+                      center.y - size.height * 0.5f,
+                      size.width, size.height);
+}
+
+float TargetTracker::templateSimilarity(const cv::Mat &lhs,
+                                        const cv::Mat &rhs)
+{
+    if (lhs.empty() || rhs.empty() || lhs.size() != rhs.size()) {
+        return 0.0f;
+    }
+
+    cv::Mat lhsFloat;
+    cv::Mat rhsFloat;
+    lhs.convertTo(lhsFloat, CV_32F);
+    rhs.convertTo(rhsFloat, CV_32F);
+
+    const double lhsEnergy = cv::norm(lhsFloat, cv::NORM_L2);
+    const double rhsEnergy = cv::norm(rhsFloat, cv::NORM_L2);
+    const double denominator = lhsEnergy * rhsEnergy;
+    if (denominator <= 1.0e-9) {
+        const double meanDifference = cv::norm(
+                    lhsFloat, rhsFloat, cv::NORM_L1)
+                / static_cast<double>(lhsFloat.total() * 255.0);
+        return clamp01(static_cast<float>(1.0 - meanDifference));
+    }
+
+    const double squaredDifference =
+            cv::norm(lhsFloat, rhsFloat, cv::NORM_L2SQR);
+    const double normalizedSsd = squaredDifference / denominator;
+    return clamp01(static_cast<float>(1.0 - normalizedSsd));
+}
+
+void TargetTracker::resetKalman(const cv::Point2f &center)
+{
+    m_kalman.init(4, 2, 0, CV_32F);
+    cv::setIdentity(m_kalman.measurementMatrix);
+    cv::setIdentity(m_kalman.measurementNoiseCov);
+    m_kalman.measurementNoiseCov *= 12.0;
+
+    m_kalman.statePost = (cv::Mat_<float>(4, 1)
+                          << center.x, center.y, 0.0f, 0.0f);
+    m_kalman.errorCovPost = (cv::Mat_<float>(4, 4)
+                             << 25.0f, 0.0f, 0.0f, 0.0f,
+                                0.0f, 25.0f, 0.0f, 0.0f,
+                                0.0f, 0.0f, 100.0f, 0.0f,
+                                0.0f, 0.0f, 0.0f, 100.0f);
+    m_kalmanReady = true;
+    configureKalman(kDefaultDtSec);
+}
+
+void TargetTracker::configureKalman(float dt)
+{
+    if (!m_kalmanReady) {
+        return;
+    }
+
+    m_kalman.transitionMatrix = (cv::Mat_<float>(4, 4)
+                                 << 1.0f, 0.0f, dt, 0.0f,
+                                    0.0f, 1.0f, 0.0f, dt,
+                                    0.0f, 0.0f, 1.0f, 0.0f,
+                                    0.0f, 0.0f, 0.0f, 1.0f);
+
+    const float dt2 = dt * dt;
+    const float dt3 = dt2 * dt;
+    const float dt4 = dt3 * dt;
+    constexpr float accelerationNoise = 8.0f;
+    m_kalman.processNoiseCov = (cv::Mat_<float>(4, 4)
+                                << dt4 / 4.0f * accelerationNoise, 0.0f,
+                                   dt3 / 2.0f * accelerationNoise, 0.0f,
+                                   0.0f, dt4 / 4.0f * accelerationNoise,
+                                   0.0f, dt3 / 2.0f * accelerationNoise,
+                                   dt3 / 2.0f * accelerationNoise, 0.0f,
+                                   dt2 * accelerationNoise, 0.0f,
+                                   0.0f, dt3 / 2.0f * accelerationNoise,
+                                   0.0f, dt2 * accelerationNoise);
+}
+
+cv::Rect TargetTracker::dynamicSearchRect(
+        const cv::Point2f &predictedCenter, float dt) const
+{
+    const cv::Size imageSize = m_previousGray.size();
+    const cv::Size templateSize = m_currentTemplate.size();
+    const float speed = std::max(
+                std::fabs(m_kalman.statePost.at<float>(2)),
+                std::fabs(m_kalman.statePost.at<float>(3)));
+    const int baseMargin = clampInt(
+                cvRound(0.25f * std::max(templateSize.width,
+                                         templateSize.height)), 4, 16);
+    int radius = clampInt(
+                cvRound(2.0f * speed * dt + baseMargin),
+                m_config.minSearchMarginPx,
+                m_config.maxSearchMarginPx);
+    if (m_coastFrames > 0) {
+        radius = clampInt(cvRound(radius * 1.5f),
+                          m_config.minSearchMarginPx,
+                          m_config.maxSearchMarginPx);
+    }
+
+    const int desiredWidth = templateSize.width
+            + 2 * radius + std::max(0, cvRound(templateSize.width * 0.1f));
+    const int desiredHeight = templateSize.height
+            + 2 * radius + std::max(0, cvRound(templateSize.height * 0.1f));
+    const int width = std::min(imageSize.width, desiredWidth);
+    const int height = std::min(imageSize.height, desiredHeight);
+    int left = cvRound(predictedCenter.x - width * 0.5f);
+    int top = cvRound(predictedCenter.y - height * 0.5f);
+    left = clampInt(left, 0, std::max(0, imageSize.width - width));
+    top = clampInt(top, 0, std::max(0, imageSize.height - height));
+    return cv::Rect(left, top, width, height);
+}
+
+TargetTracker::MatchCandidate TargetTracker::matchAtScale(
+        const cv::Mat &gray,
+        const cv::Rect &searchRect,
+        const cv::Mat &baseTemplate,
+        float scale,
+        const cv::Point2f &predictedCenter,
+        float searchRadius,
+        bool usedAnchor) const
+{
+    MatchCandidate candidate;
+    if (scale <= 0.0f || searchRect.empty()) {
+        return candidate;
+    }
+
+    const cv::Rect safeSearch = searchRect & cv::Rect(0, 0, gray.cols, gray.rows);
+    if (safeSearch.width < 2 || safeSearch.height < 2) {
+        return candidate;
+    }
+
+    cv::Mat scaledTemplate;
+    const cv::Size scaledSize(
+                std::max(1, cvRound(baseTemplate.cols * scale)),
+                std::max(1, cvRound(baseTemplate.rows * scale)));
+    if (scaledSize == baseTemplate.size()) {
+        scaledTemplate = baseTemplate;
+    } else {
+        cv::resize(baseTemplate, scaledTemplate, scaledSize,
+                   0.0, 0.0, cv::INTER_LINEAR);
+    }
+    if (scaledTemplate.cols > safeSearch.width
+            || scaledTemplate.rows > safeSearch.height) {
+        return candidate;
+    }
+
+    cv::Mat searchImage = gray(safeSearch);
+    cv::Point coarseLocation(0, 0);
+    bool usedCoarse = false;
+
+    // 对较大 ROI 先做半分辨率峰值搜索，再回到原分辨率细搜索。
+    if (safeSearch.width >= 64 && safeSearch.height >= 64
+            && scaledTemplate.cols >= 16 && scaledTemplate.rows >= 16) {
+        cv::Mat coarseSearch;
+        cv::Mat coarseTemplate;
+        cv::resize(searchImage, coarseSearch, cv::Size(), 0.5, 0.5,
+                   cv::INTER_AREA);
+        cv::resize(scaledTemplate, coarseTemplate, cv::Size(), 0.5, 0.5,
+                   cv::INTER_AREA);
+        if (coarseTemplate.cols <= coarseSearch.cols
+                && coarseTemplate.rows <= coarseSearch.rows) {
+            cv::Mat coarseResult;
+            cv::matchTemplate(coarseSearch, coarseTemplate, coarseResult,
+                              cv::TM_SQDIFF_NORMED);
+            double coarseMin = 0.0;
+            cv::Point coarseMinLocation;
+            cv::minMaxLoc(coarseResult, &coarseMin, nullptr,
+                          &coarseMinLocation, nullptr);
+            if (std::isfinite(coarseMin)) {
+                coarseLocation = cv::Point(cvRound(coarseMinLocation.x * 2.0),
+                                           cvRound(coarseMinLocation.y * 2.0));
+                usedCoarse = true;
+            }
+        }
+    }
+
+    int searchLeft = safeSearch.x;
+    int searchTop = safeSearch.y;
+    int searchRight = safeSearch.x + safeSearch.width;
+    int searchBottom = safeSearch.y + safeSearch.height;
+    if (usedCoarse) {
+        const int margin = m_config.coarseRadiusPx;
+        searchLeft = safeSearch.x + coarseLocation.x - margin;
+        searchTop = safeSearch.y + coarseLocation.y - margin;
+        searchRight = safeSearch.x + coarseLocation.x
+                + scaledTemplate.cols + margin;
+        searchBottom = safeSearch.y + coarseLocation.y
+                + scaledTemplate.rows + margin;
+    }
+
+    const int maxLeft = safeSearch.x + safeSearch.width - scaledTemplate.cols;
+    const int maxTop = safeSearch.y + safeSearch.height - scaledTemplate.rows;
+    searchLeft = clampInt(searchLeft, safeSearch.x, maxLeft);
+    searchTop = clampInt(searchTop, safeSearch.y, maxTop);
+    searchRight = clampInt(searchRight,
+                           searchLeft + scaledTemplate.cols,
+                           safeSearch.x + safeSearch.width);
+    searchBottom = clampInt(searchBottom,
+                            searchTop + scaledTemplate.rows,
+                            safeSearch.y + safeSearch.height);
+
+    const cv::Rect fineSearch(searchLeft, searchTop,
+                              searchRight - searchLeft,
+                              searchBottom - searchTop);
+    cv::Mat result;
+    cv::matchTemplate(gray(fineSearch), scaledTemplate, result,
+                      cv::TM_SQDIFF_NORMED);
+    if (result.empty()) {
+        return candidate;
+    }
+
+    double minimum = 0.0;
+    cv::Point minimumLocation;
+    cv::minMaxLoc(result, &minimum, nullptr, &minimumLocation, nullptr);
+    if (!std::isfinite(minimum)) {
+        return candidate;
+    }
+
+    minimum = std::max(0.0, std::min(1.0, minimum));
+    candidate.valid = true;
+    candidate.patchRect = cv::Rect(fineSearch.x + minimumLocation.x,
+                                   fineSearch.y + minimumLocation.y,
+                                   scaledTemplate.cols,
+                                   scaledTemplate.rows);
+    candidate.scale = scale;
+    candidate.appearance = clamp01(static_cast<float>(1.0 - minimum));
+    candidate.usedAnchor = usedAnchor;
+
+    const cv::Point2f patchCenter(
+                candidate.patchRect.x + candidate.patchRect.width * 0.5f,
+                candidate.patchRect.y + candidate.patchRect.height * 0.5f);
+    const cv::Point2f candidateCenter(
+                patchCenter.x - m_templateOffsetFromCenter.x * scale,
+                patchCenter.y - m_templateOffsetFromCenter.y * scale);
+    candidate.targetBox = targetBoxAt(
+                candidateCenter,
+                cv::Size2f(m_targetSize.width * scale,
+                           m_targetSize.height * scale));
+
+    const float dx = candidateCenter.x - predictedCenter.x;
+    const float dy = candidateCenter.y - predictedCenter.y;
+    const float normalizedError =
+            std::sqrt(dx * dx + dy * dy) / (searchRadius + kEpsilon);
+    candidate.predictionScore = clamp01(1.0f - normalizedError);
+    return candidate;
+}
+
+void TargetTracker::prepareMotionMask(const cv::Mat &gray,
+                                      const cv::Rect &currentSearchRect)
+{
+    m_motionMask.release();
+    m_motionUnionRect = cv::Rect();
+    m_hasMotionMask = false;
+
+    if (!m_config.enableMotionGate || m_previousGray.empty()
+            || m_previousGray.size() != gray.size()) {
+        return;
+    }
+
+    cv::Rect unionRect = currentSearchRect;
+    if (!m_previousSearchRect.empty()) {
+        unionRect |= m_previousSearchRect;
+    }
+    unionRect &= cv::Rect(0, 0, gray.cols, gray.rows);
+    if (unionRect.width < 2 || unionRect.height < 2) {
+        return;
+    }
+
+    cv::Mat difference;
+    cv::absdiff(m_previousGray(unionRect), gray(unionRect), difference);
+    cv::GaussianBlur(difference, difference, cv::Size(3, 3), 0.0);
+
+    double maximumDifference = 0.0;
+    cv::minMaxLoc(difference, nullptr, &maximumDifference);
+    if (maximumDifference < 6.0) {
+        return;
+    }
+
+    cv::adaptiveThreshold(difference, m_motionMask, 255,
+                          cv::ADAPTIVE_THRESH_GAUSSIAN_C,
+                          cv::THRESH_BINARY, 9, 3.0);
+    const cv::Mat kernel = cv::getStructuringElement(
+                cv::MORPH_RECT, cv::Size(3, 3));
+    cv::dilate(m_motionMask, m_motionMask, kernel);
+
+    if (cv::countNonZero(m_motionMask) < 4) {
+        // 目标静止时局部帧差可以为空；此时运动项保持中性，
+        // 不能把“没有运动”误判成“目标不存在”。
+        m_motionMask.release();
+        return;
+    }
+
+    m_motionUnionRect = unionRect;
+    m_hasMotionMask = true;
+}
+
+float TargetTracker::motionSupportAt(const cv::Point2f &candidateCenter,
+                                     const cv::Size2f &targetSize) const
+{
+    if (!m_hasMotionMask || m_motionUnionRect.empty()) {
+        return kMotionNeutral;
+    }
+
+    cv::Rect targetRect(
+                cvRound(candidateCenter.x - targetSize.width * 0.5f),
+                cvRound(candidateCenter.y - targetSize.height * 0.5f),
+                std::max(1, cvRound(targetSize.width)),
+                std::max(1, cvRound(targetSize.height)));
+    targetRect &= m_motionUnionRect;
+    if (targetRect.empty()) {
+        return 0.0f;
+    }
+
+    const cv::Rect localTarget(targetRect.x - m_motionUnionRect.x,
+                               targetRect.y - m_motionUnionRect.y,
+                               targetRect.width,
+                               targetRect.height);
+    const int intersection = cv::countNonZero(m_motionMask(localTarget));
+    return clamp01(static_cast<float>(intersection)
+                   / static_cast<float>(targetRect.area()));
+}
+
+TargetTracker::MatchCandidate TargetTracker::chooseBestCandidate(
+        const cv::Mat &gray,
+        const cv::Rect &searchRect,
+        const cv::Point2f &predictedCenter,
+        float searchRadius,
+        bool allowMultiScale)
+{
+    std::vector<MatchCandidate> candidates;
+    candidates.reserve(6);
+    candidates.push_back(matchAtScale(
+                             gray, searchRect, m_anchorTemplate, 1.0f,
+                             predictedCenter, searchRadius, true));
+    candidates.push_back(matchAtScale(
+                             gray, searchRect, m_currentTemplate, 1.0f,
+                             predictedCenter, searchRadius, false));
+
+    MatchCandidate bestSingle;
+    for (const MatchCandidate &candidate : candidates) {
+        if (candidate.valid
+                && (!bestSingle.valid
+                    || candidate.appearance > bestSingle.appearance)) {
+            bestSingle = candidate;
+        }
+    }
+
+    const bool shouldTryScales = allowMultiScale
+            || (bestSingle.valid
+                && bestSingle.appearance
+                   < m_config.acceptConfidence
+                     + m_config.multiScaleTriggerMargin);
+    if (shouldTryScales) {
+        const float scales[] = {0.9f, 1.1f};
+        for (float scale : scales) {
+            candidates.push_back(matchAtScale(
+                                     gray, searchRect, m_anchorTemplate, scale,
+                                     predictedCenter, searchRadius, true));
+            candidates.push_back(matchAtScale(
+                                     gray, searchRect, m_currentTemplate, scale,
+                                     predictedCenter, searchRadius, false));
+        }
+    }
+
+    prepareMotionMask(gray, searchRect);
+
+    MatchCandidate best;
+    for (MatchCandidate &candidate : candidates) {
+        if (!candidate.valid) {
+            continue;
+        }
+
+        candidate.motionSupport = motionSupportAt(
+                    cv::Point2f(candidate.targetBox.x
+                                + candidate.targetBox.width * 0.5f,
+                                candidate.targetBox.y
+                                + candidate.targetBox.height * 0.5f),
+                    cv::Size2f(candidate.targetBox.width,
+                               candidate.targetBox.height));
+
+        const double cost =
+                0.60 * (1.0 - candidate.appearance)
+                + 0.30 * (1.0 - candidate.predictionScore)
+                + 0.10 * (1.0 - candidate.motionSupport);
+        candidate.confidence = clamp01(static_cast<float>(1.0 - cost));
+
+        if (!best.valid
+                || candidate.confidence > best.confidence
+                || (std::fabs(candidate.confidence - best.confidence) < 1.0e-5f
+                    && candidate.appearance > best.appearance)) {
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+void TargetTracker::updateCurrentTemplate(const cv::Mat &matchedPatch)
+{
+    if (matchedPatch.empty() || m_currentTemplate.empty()) {
+        return;
+    }
+
+    cv::Mat normalizedPatch;
+    if (matchedPatch.size() == m_currentTemplate.size()) {
+        normalizedPatch = matchedPatch;
+    } else {
+        cv::resize(matchedPatch, normalizedPatch, m_currentTemplate.size(),
+                   0.0, 0.0, cv::INTER_LINEAR);
+    }
+
+    cv::Mat blended;
+    const double alpha = m_config.templateAlpha;
+    cv::addWeighted(m_currentTemplate, 1.0 - alpha,
+                    normalizedPatch, alpha, 0.0, blended);
+    m_currentTemplate = blended;
+}

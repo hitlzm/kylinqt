@@ -13,9 +13,12 @@
 #include <QtMath>
 #include <QMouseEvent>
 #include <QUrl>
+#include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <clocale>
+#include <limits>
 
 #ifndef KYLIN_CCD_DISPLAY_ROTATE_DEFAULT
 #define KYLIN_CCD_DISPLAY_ROTATE_DEFAULT 1
@@ -956,6 +959,19 @@ void VlcVideoItem::setCcdDisplayRotationEnabled(bool on)
     emit ccdDisplayRotationEnabledChanged();
 }
 
+void VlcVideoItem::setTargetSelectionMode(bool on)
+{
+    if (m_targetSelectionMode == on)
+        return;
+
+    m_targetSelectionMode = on;
+    if (!on && m_targetSelecting) {
+        m_targetSelecting = false;
+        emit targetSelectionChanged(0.0, 0.0, 0.0, 0.0);
+    }
+    emit targetSelectionModeChanged();
+}
+
 void VlcVideoItem::refreshDisplayRotation()
 {
     const qreal nextDegrees =
@@ -1569,6 +1585,26 @@ void VlcVideoItem::processMpvEvents()
 void VlcVideoItem::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton) {
+        if (m_targetSelectionMode && m_ccdSource.load()) {
+            int frameX = 0;
+            int frameY = 0;
+            if (!mapItemPointToFrame(event->localPos().x(),
+                                     event->localPos().y(),
+                                     &frameX, &frameY)) {
+                emit errorReadingPixel(
+                            QStringLiteral("框选起点不在视频画面内"));
+                event->accept();
+                return;
+            }
+
+            m_targetSelecting = true;
+            m_selectionPressItem = event->localPos();
+            m_selectionCurrentItem = event->localPos();
+            emitTargetSelectionRect();
+            event->accept();
+            return;
+        }
+
         // 坐标映射与“是否落在视频画面内”的判定都在 requestPixelAt 中完成；
         // 点击在视频画面之外（黑边）时静默忽略，不输出、不发送偏差像素。
         requestPixelAt(event->pos().x(), event->pos().y());
@@ -1577,6 +1613,148 @@ void VlcVideoItem::mousePressEvent(QMouseEvent *event)
     }
     //如果不是左键，默认处理
     QQuickFramebufferObject::mousePressEvent(event);
+}
+
+void VlcVideoItem::mouseMoveEvent(QMouseEvent *event)
+{
+    if (m_targetSelecting) {
+        m_selectionCurrentItem = event->localPos();
+        emitTargetSelectionRect();
+        event->accept();
+        return;
+    }
+    QQuickFramebufferObject::mouseMoveEvent(event);
+}
+
+void VlcVideoItem::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (m_targetSelecting && event->button() == Qt::LeftButton) {
+        m_selectionCurrentItem = event->localPos();
+
+        const qreal left = std::min(m_selectionPressItem.x(),
+                                    m_selectionCurrentItem.x());
+        const qreal top = std::min(m_selectionPressItem.y(),
+                                   m_selectionCurrentItem.y());
+        const qreal right = std::max(m_selectionPressItem.x(),
+                                     m_selectionCurrentItem.x());
+        const qreal bottom = std::max(m_selectionPressItem.y(),
+                                      m_selectionCurrentItem.y());
+
+        const QPointF corners[] = {
+            QPointF(left, top),
+            QPointF(right, top),
+            QPointF(right, bottom),
+            QPointF(left, bottom)
+        };
+
+        int minX = std::numeric_limits<int>::max();
+        int minY = std::numeric_limits<int>::max();
+        int maxX = std::numeric_limits<int>::min();
+        int maxY = std::numeric_limits<int>::min();
+        bool mapped = true;
+        for (const QPointF &corner : corners) {
+            int frameX = 0;
+            int frameY = 0;
+            if (!mapItemPointToFrame(corner.x(), corner.y(),
+                                     &frameX, &frameY)) {
+                mapped = false;
+                break;
+            }
+            minX = std::min(minX, frameX);
+            minY = std::min(minY, frameY);
+            maxX = std::max(maxX, frameX);
+            maxY = std::max(maxY, frameY);
+        }
+
+        m_targetSelecting = false;
+        setTargetSelectionMode(false);
+
+        const int boxWidth = mapped ? maxX - minX + 1 : 0;
+        const int boxHeight = mapped ? maxY - minY + 1 : 0;
+        if (!mapped || boxWidth < 8 || boxHeight < 8) {
+            emit targetSelectionChanged(0.0, 0.0, 0.0, 0.0);
+            emit errorReadingPixel(
+                        QStringLiteral("框选范围过小或超出视频画面，请重新框选"));
+        } else {
+            emit targetSelectionChanged(0.0, 0.0, 0.0, 0.0);
+            emit targetSelectionCompleted(minX, minY, boxWidth, boxHeight);
+        }
+        event->accept();
+        return;
+    }
+
+    QQuickFramebufferObject::mouseReleaseEvent(event);
+}
+
+void VlcVideoItem::emitTargetSelectionRect()
+{
+    const qreal x = std::min(m_selectionPressItem.x(),
+                             m_selectionCurrentItem.x());
+    const qreal y = std::min(m_selectionPressItem.y(),
+                             m_selectionCurrentItem.y());
+    const qreal width = std::fabs(m_selectionCurrentItem.x()
+                                  - m_selectionPressItem.x());
+    const qreal height = std::fabs(m_selectionCurrentItem.y()
+                                   - m_selectionPressItem.y());
+    emit targetSelectionChanged(x, y, width, height);
+}
+
+bool VlcVideoItem::mapItemPointToFrame(qreal itemX,
+                                      qreal itemY,
+                                      int *frameX,
+                                      int *frameY) const
+{
+    if (!frameX || !frameY)
+        return false;
+
+    int sourceWidth = 0;
+    int sourceHeight = 0;
+    {
+        QMutexLocker lock(&m_frameMutex);
+        sourceWidth = static_cast<int>(m_width);
+        sourceHeight = static_cast<int>(m_height);
+    }
+    if (sourceWidth <= 0 || sourceHeight <= 0
+            || width() <= 0.0 || height() <= 0.0) {
+        return false;
+    }
+
+    const VideoDisplayGeometry::Geometry geometry =
+            VideoDisplayGeometry::calculate(
+                sourceWidth, sourceHeight, m_displayRotationDegrees);
+    if (geometry.isEmpty())
+        return false;
+
+    const qreal scale = std::min(width() / geometry.cropWidth,
+                                 height() / geometry.cropHeight);
+    const qreal displayWidth = geometry.cropWidth * scale;
+    const qreal displayHeight = geometry.cropHeight * scale;
+    const qreal offsetX = (width() - displayWidth) * 0.5;
+    const qreal offsetY = (height() - displayHeight) * 0.5;
+    if (itemX < offsetX || itemX > offsetX + displayWidth
+            || itemY < offsetY || itemY > offsetY + displayHeight) {
+        return false;
+    }
+
+    const qreal cropPixelX =
+            ((itemX - offsetX) / displayWidth - 0.5) * geometry.cropWidth;
+    const qreal cropPixelY =
+            ((itemY - offsetY) / displayHeight - 0.5) * geometry.cropHeight;
+
+    // 与 VideoDisplayGeometry::fragmentShader() 使用同一逆变换。
+    const qreal sourcePixelX = geometry.centerX
+            + geometry.rotationCos * cropPixelX
+            - geometry.rotationSin * cropPixelY;
+    const qreal sourceBottomUpY = geometry.centerY
+            + geometry.rotationSin * cropPixelX
+            + geometry.rotationCos * cropPixelY;
+
+    // glReadPixels 第 0 行是画面底部；StreamProcessor 会先翻转为
+    // top-down 处理坐标，因此框选结果也转换到同一坐标系。
+    const qreal sourceTopDownY = sourceHeight - 1.0 - sourceBottomUpY;
+    *frameX = qBound(0, qRound(sourcePixelX), sourceWidth - 1);
+    *frameY = qBound(0, qRound(sourceTopDownY), sourceHeight - 1);
+    return true;
 }
 
 // ══════════════════════════════════════════════════════════════════

@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QMutex>
 #include <QColor>
+#include <QPointF>
 #include <QSize>
 #include <QVariantMap>
 #include <atomic>
@@ -36,6 +37,10 @@ class VlcVideoItem : public QQuickFramebufferObject
     Q_PROPERTY(qreal displayRotationDegrees
                READ displayRotationDegrees
                NOTIFY displayRotationChanged)
+    Q_PROPERTY(bool targetSelectionMode
+               READ targetSelectionMode
+               WRITE setTargetSelectionMode
+               NOTIFY targetSelectionModeChanged)
     Q_PROPERTY(bool recording READ recording NOTIFY recordingChanged)
 
 public:
@@ -76,6 +81,8 @@ public:
 protected:
     /// 直接处理鼠标点击，绕过 QML MouseArea 在 FBO 上的事件传递问题
     void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
 
 public:
     // ── StreamProcessor 接口 ──────────────────────────────
@@ -119,6 +126,11 @@ public:
         return m_displayRotationDegrees;
     }
 
+    // CCD 模板跟踪手动框选模式。开启后左键拖动形成目标框，
+    // 不再把左键作为图像导引头的像素偏差点击。
+    bool targetSelectionMode() const { return m_targetSelectionMode; }
+    void setTargetSelectionMode(bool on);
+
     // ── 视频接收侧延迟探针（测试用，默认关闭）──────────────
     /// 等价于环境变量 KYLIN_LATPROBE=1；打开后无需重启即可持续测量
     Q_INVOKABLE void setLatencyProbeEnabled(bool on);
@@ -148,6 +160,7 @@ signals:
     void ccdSourceChanged();
     void ccdDisplayRotationEnabledChanged();
     void displayRotationChanged();
+    void targetSelectionModeChanged();
     void recordingChanged();
     void stopped();
     void ended();
@@ -162,6 +175,10 @@ signals:
     // ── 像素读取结果信号 ──────────────────────────────────
     /// 点击到视频画面内时发出，携带帧坐标，请求图像导引头发送偏差像素
     void reqDeviationToImg(int frameX, int frameY);
+    /// 框选过程中发出控件坐标，供 QML 显示拖拽矩形。
+    void targetSelectionChanged(qreal x, qreal y, qreal width, qreal height);
+    /// 框选完成，携带图像处理坐标系中的整数目标框。
+    void targetSelectionCompleted(int x, int y, int width, int height);
     void errorReadingPixel(QString message);
 
 private slots:
@@ -182,6 +199,9 @@ private:
     void ensureMpvCreated();
     void refreshDisplayRotation();
     static bool readCcdRotationEnvironmentDefault();
+    bool mapItemPointToFrame(qreal itemX, qreal itemY,
+                             int *frameX, int *frameY) const;
+    void emitTargetSelectionRect();
 
     // 视频接收侧延迟探针打点（仅导引头直显、且探针打开时生效）
     void reportLatencySample(bool newFrameRendered);
@@ -238,6 +258,10 @@ private:
     std::atomic<bool> m_ccdSource{false};
     bool m_ccdDisplayRotationEnabled = true;
     qreal m_displayRotationDegrees = 0.0;
+    bool m_targetSelectionMode = false;
+    bool m_targetSelecting = false;
+    QPointF m_selectionPressItem;
+    QPointF m_selectionCurrentItem;
 
     bool m_playing = false;
     bool m_playClicked = false;

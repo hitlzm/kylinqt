@@ -1,0 +1,164 @@
+#ifndef TARGETTRACKER_H
+#define TARGETTRACKER_H
+
+#include <QMetaType>
+#include <QtGlobal>
+
+#include <opencv2/core.hpp>
+#include <opencv2/video/tracking.hpp>
+
+// 单目标局部模板跟踪配置。默认值对应
+// 《飞腾 D2000 单目标运动跟踪 Qt C++ 工程实现方案》的起始参数。
+struct TrackConfig
+{
+    int minTargetSizePx = 8;
+    int templateContextPx = 2;
+    int coarseRadiusPx = 2;
+    int minSearchMarginPx = 6;
+    int maxSearchMarginPx = 40;
+    double acceptConfidence = 0.55;
+    double updateConfidence = 0.78;
+    double minAppearance = 0.35;
+    double templateAlpha = 0.10;
+    double multiScaleTriggerMargin = 0.10;
+    int maxCoastFrames = 10;
+    int lostFrames = 15;
+    bool enableMotionGate = true;
+    bool enableGmmInitCheck = false;
+};
+
+enum class TrackStatus
+{
+    Idle,
+    Initializing,
+    Tracking,
+    Coasting,
+    Lost
+};
+
+struct TrackResult
+{
+    TrackStatus status = TrackStatus::Idle;
+    cv::Rect2f box;
+    cv::Point2f center{-1.0f, -1.0f};
+    cv::Point2f velocity{0.0f, 0.0f};
+    float confidence = 0.0f;
+    float motionSupport = 0.0f;
+    float appearance = 0.0f;
+    float anchorScore = 0.0f;
+    float currentScore = 0.0f;
+    qint64 frameTimestampNs = 0;
+    qint64 processTimeUs = 0;
+    bool templateUpdated = false;
+};
+
+Q_DECLARE_METATYPE(TrackResult)
+
+/**
+ * @brief 单目标灰度模板跟踪器
+ *
+ * 每帧流程：
+ *   1. 常速度 Kalman 预测目标中心；
+ *   2. 围绕预测中心建立自适应局部搜索窗；
+ *   3. 对基准模板和当前模板执行粗到细 SSD 匹配；
+ *   4. 低置信度时追加 0.9/1.1 尺度候选；
+ *   5. 融合外观、预测位置和局部帧差软评分；
+ *   6. 高置信度时修正 Kalman 并按门控更新当前模板。
+ *
+ * initialize() 和 process() 都在调用方的工作线程中执行，本类不创建线程。
+ * 输入图像必须为 CV_8UC1；非灰度输入会在 initialize() 中拒绝。
+ */
+class TargetTracker
+{
+public:
+    TargetTracker();
+
+    bool initialize(const cv::Mat &gray,
+                    const cv::Rect2f &selectedBox,
+                    qint64 timestampNs);
+    TrackResult process(const cv::Mat &gray, qint64 timestampNs);
+    void reset();
+
+    bool isInitialized() const
+    {
+        return m_status != TrackStatus::Idle
+                && m_status != TrackStatus::Lost;
+    }
+
+    TrackStatus status() const { return m_status; }
+    const TrackConfig &config() const { return m_config; }
+    void setConfig(const TrackConfig &config);
+
+    static const char *statusName(TrackStatus status);
+
+private:
+    struct MatchCandidate
+    {
+        bool valid = false;
+        cv::Rect patchRect;
+        cv::Rect2f targetBox;
+        float scale = 1.0f;
+        float appearance = 0.0f;
+        float predictionScore = 0.0f;
+        float motionSupport = 0.5f;
+        float confidence = 0.0f;
+        bool usedAnchor = false;
+    };
+
+    static float normalizeDt(qint64 timestampNs, qint64 previousNs,
+                             float previousDt);
+    static cv::Rect clampRectToImage(const cv::Rect &rect,
+                                     const cv::Size &imageSize);
+    static cv::Rect2f targetBoxAt(const cv::Point2f &center,
+                                  const cv::Size2f &size);
+    static float templateSimilarity(const cv::Mat &lhs,
+                                    const cv::Mat &rhs);
+
+    void resetKalman(const cv::Point2f &center);
+    void configureKalman(float dt);
+    cv::Rect dynamicSearchRect(const cv::Point2f &predictedCenter,
+                               float dt) const;
+    MatchCandidate matchAtScale(const cv::Mat &gray,
+                                const cv::Rect &searchRect,
+                                const cv::Mat &baseTemplate,
+                                float scale,
+                                const cv::Point2f &predictedCenter,
+                                float searchRadius,
+                                bool usedAnchor) const;
+    void prepareMotionMask(const cv::Mat &gray,
+                           const cv::Rect &currentSearchRect);
+    float motionSupportAt(const cv::Point2f &candidateCenter,
+                          const cv::Size2f &targetSize) const;
+    MatchCandidate chooseBestCandidate(const cv::Mat &gray,
+                                       const cv::Rect &searchRect,
+                                       const cv::Point2f &predictedCenter,
+                                       float searchRadius,
+                                       bool allowMultiScale);
+    void updateCurrentTemplate(const cv::Mat &matchedPatch);
+
+    TrackConfig m_config;
+    TrackStatus m_status = TrackStatus::Idle;
+    cv::KalmanFilter m_kalman;
+    bool m_kalmanReady = false;
+
+    cv::Mat m_anchorTemplate;
+    cv::Mat m_currentTemplate;
+    cv::Mat m_previousGray;
+
+    cv::Rect2f m_selectedBox;
+    cv::Size2f m_targetSize;
+    cv::Point2f m_templateOffsetFromCenter;
+    cv::Rect m_previousSearchRect;
+    cv::Mat m_motionMask;
+    cv::Rect m_motionUnionRect;
+    bool m_hasMotionMask = false;
+    cv::Point2f m_lastAcceptedCenter;
+    bool m_hasLastAcceptedCenter = false;
+
+    qint64 m_lastTimestampNs = 0;
+    float m_lastDt = 1.0f / 30.0f;
+    int m_coastFrames = 0;
+    int m_consecutiveStableFrames = 0;
+};
+
+#endif // TARGETTRACKER_H

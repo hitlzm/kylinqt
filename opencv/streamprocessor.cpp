@@ -246,13 +246,129 @@ void StreamProcessor::setInferenceEnabled(bool enabled) {
         m_tracker.reset();
         m_kalmanFirstFrame = true;
         m_gateRejectStreak = 0;
-        m_centerX = -1;
-        m_centerY = -1;
-        emit targetCenterChanged(-1, -1);
+        if (!m_templateTrackingActive && !m_templateTrackRequestPending) {
+            m_centerX = -1;
+            m_centerY = -1;
+            emit targetCenterChanged(-1, -1);
+        }
     }
 
     qDebug() << "[StreamProcessor] inference"
              << (enabled ? "enabled" : "disabled");
+}
+
+void StreamProcessor::startTemplateTracking(int centerX,
+                                            int centerY,
+                                            int boxWidth,
+                                            int boxHeight)
+{
+    m_templateTracker.reset();
+    m_templateRequestCenterX = centerX;
+    m_templateRequestCenterY = centerY;
+    m_templateRequestWidth = std::max(1, boxWidth);
+    m_templateRequestHeight = std::max(1, boxHeight);
+    m_templateTrackRequestPending = true;
+    m_templateTrackingActive = true;
+    m_templateTimestamp.invalidate();
+    m_centerX = -1;
+    m_centerY = -1;
+
+    TrackResult initializing;
+    initializing.status = TrackStatus::Initializing;
+    initializing.center = cv::Point2f(static_cast<float>(centerX),
+                                       static_cast<float>(centerY));
+    initializing.box = cv::Rect2f(
+                static_cast<float>(centerX - boxWidth / 2),
+                static_cast<float>(centerY - boxHeight / 2),
+                static_cast<float>(boxWidth),
+                static_cast<float>(boxHeight));
+    emit templateTracked(initializing);
+
+    qDebug() << "[StreamProcessor] template tracking request:"
+             << "center" << centerX << centerY
+             << "size" << boxWidth << "x" << boxHeight;
+}
+
+void StreamProcessor::stopTemplateTracking()
+{
+    m_templateTrackRequestPending = false;
+    m_templateTrackingActive = false;
+    m_templateTracker.reset();
+    m_templateTimestamp.invalidate();
+    m_centerX = -1;
+    m_centerY = -1;
+    emit targetCenterChanged(-1, -1);
+
+    TrackResult idle;
+    idle.status = TrackStatus::Idle;
+    emit templateTracked(idle);
+    qDebug() << "[StreamProcessor] template tracking stopped";
+}
+
+void StreamProcessor::drawTemplateTrack(cv::Mat &frame,
+                                        const TrackResult &result)
+{
+    if (frame.empty() || result.box.width <= 0.0f
+            || result.box.height <= 0.0f) {
+        return;
+    }
+
+    cv::Scalar color;
+    const char *state = "TRACK";
+    switch (result.status) {
+    case TrackStatus::Tracking:
+        color = cv::Scalar(0, 220, 0);
+        state = "TRACK";
+        break;
+    case TrackStatus::Coasting:
+        color = cv::Scalar(0, 180, 255);
+        state = "COAST";
+        break;
+    case TrackStatus::Lost:
+        color = cv::Scalar(0, 0, 255);
+        state = "LOST";
+        break;
+    default:
+        color = cv::Scalar(200, 200, 200);
+        state = "INIT";
+        break;
+    }
+
+    if (result.status != TrackStatus::Lost) {
+        cv::Rect box(cvRound(result.box.x), cvRound(result.box.y),
+                     std::max(1, cvRound(result.box.width)),
+                     std::max(1, cvRound(result.box.height)));
+        box &= cv::Rect(0, 0, frame.cols, frame.rows);
+        if (!box.empty()) {
+            cv::rectangle(frame, box, color, 2, cv::LINE_AA);
+            cv::drawMarker(frame, cv::Point(cvRound(result.center.x),
+                                            cvRound(result.center.y)),
+                           color, cv::MARKER_CROSS, 8, 1, cv::LINE_AA);
+        }
+    }
+
+    QString labelText = QStringLiteral("%1 %2%")
+            .arg(QString::fromLatin1(state))
+            .arg(cvRound(result.confidence * 100.0f));
+    const std::string label = labelText.toStdString();
+    cv::putText(frame, label, cv::Point(8, 22),
+                cv::FONT_HERSHEY_SIMPLEX, 0.55,
+                color, 1, cv::LINE_AA);
+}
+
+void StreamProcessor::publishTemplateTrack(const TrackResult &result)
+{
+    emit templateTracked(result);
+
+    if (result.status == TrackStatus::Tracking
+            || result.status == TrackStatus::Coasting) {
+        m_centerX = cvRound(result.center.x);
+        m_centerY = cvRound(result.center.y);
+    } else {
+        m_centerX = -1;
+        m_centerY = -1;
+    }
+    emit targetCenterChanged(m_centerX, m_centerY);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -263,139 +379,170 @@ void StreamProcessor::setInferenceEnabled(bool enabled) {
 // ══════════════════════════════════════════════════════════════════════════════
 
 void StreamProcessor::processFrame() {
-    
     if (!m_running) {
         qDebug() << "[StreamProcessor] Stopped";
         return;
     }
 
-    // 固定目标帧间隔（ms）
     const int targetInterval = std::max(5, 1000 / m_targetFps);
-    // 未满足“外引导 + CCD 源 + 跟踪周期”时不取帧、不推理。
-    // 该门控独立于 QML 的 CPU 回读开关，防止状态切换瞬间消费残留帧。
-    if (!m_inferenceEnabled.load()
+    const bool templateActive =
+            m_templateTrackingActive || m_templateTrackRequestPending;
+    if ((!m_inferenceEnabled.load() && !templateActive)
             || (m_videoSource && !m_videoSource->cpuFrameConsumer())) {
         m_timer->start(targetInterval);
         return;
     }
-    // ── 帧率控制起点：记录本次处理开始时间 ──
+
     QElapsedTimer frameTimer;
     frameTimer.start();
 
-    // ── ① 从 VlcVideoItem 取帧 ──
     cv::Mat frame;
     if (m_videoSource) {
-        //跨线程拷贝有一定开销，后续可优化为拿共享指针
-        QImage rawFrame = m_videoSource->grabFrame();   // 线程安全深拷贝
+        QImage rawFrame = m_videoSource->grabFrame();
         if (!rawFrame.isNull()) {
-            // QImage(RGBA) → cv::Mat(BGR)
             cv::Mat rgbaMat(rawFrame.height(), rawFrame.width(),
                             CV_8UC4, const_cast<uchar*>(rawFrame.bits()),
                             static_cast<size_t>(rawFrame.bytesPerLine()));
             cv::cvtColor(rgbaMat, frame, cv::COLOR_RGBA2BGR);
-            // glReadPixels 读出的帧是 bottom-up（首行=画面底部），而 OpenCV 按 top-down 解释，
-            // 这里垂直翻转成正常画面坐标，保证检测框/目标中心与真实画面一致
             cv::flip(frame, frame, 0);
-            // frame 是独立的 BGR cv::Mat，rawFrame 可在此后释放
         }
     }
-
     if (frame.empty()) {
-        // 没有可用帧
-        m_timer->start(5);      // 快速重试
+        m_timer->start(5);
         return;
     }
 
-    // ── ② 基础图像处理 ──
     applyImageProcessing(frame);
-
-    // ── ③ ONNX YOLOv3-tiny 目标检测 ──
     std::vector<OnnxDetection> detections;
-    if (isModelLoaded()) {
-        m_detector.detect(frame, detections);
-    }
 
-    // ── ③½ 帧间隔（供卡尔曼预测与测量门限使用）──
-    float trackerDt = 0.0f;
-    if (m_kalmanFirstFrame) {
-        m_kalmanTimer.start();
-        m_kalmanFirstFrame = false;
-    } else {
-        trackerDt = static_cast<float>(m_kalmanTimer.restart()) / 1000.0f;
-    }
+    if (templateActive) {
+        cv::Mat gray;
+        cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
 
-    // ── ④ 选取目标测量：门限内的检测框里取置信度最高者 ──
-    //    门限用卡尔曼的预测位置与创新方差判断（PixelKalmanTracker::gateMeasurement），
-    //    可挡掉画面其它位置冒出来的高置信度误检；若本帧所有检测都落在门限外，
-    //    则按“无检测”处理，交由 tracker 自身的丢失/复位逻辑恢复。
-    float rawCenterX = -1.0f;
-    float rawCenterY = -1.0f;
-    const OnnxDetection *bestDet = nullptr;
-    if (!detections.empty()) {
-        const bool gateOn = m_tracker.isValid();   // 未建立航迹时无先验，不做门限
-        int rejected = 0;
-        float bestConf = 0.0f;
-        for (const auto &det : detections) {
-            const float cx = static_cast<float>(det.bbox.x
-                                                 + det.bbox.width  / 2);
-            const float cy = static_cast<float>(det.bbox.y
-                                                 + det.bbox.height / 2);
-            if (gateOn && !m_tracker.gateMeasurement(cx, cy, trackerDt)) {
-                rejected++;
-                continue;                          // 与航迹不相容 → 丢弃该候选
-            }
-            if (det.confidence > bestConf) {
-                bestConf = det.confidence;
-                bestDet  = &det;
-            }
+        if (!m_templateTimestamp.isValid()) {
+            m_templateTimestamp.start();
         }
-        if (bestDet) {
-            rawCenterX = static_cast<float>(bestDet->bbox.x
-                                            + bestDet->bbox.width  / 2);
-            rawCenterY = static_cast<float>(bestDet->bbox.y
-                                            + bestDet->bbox.height / 2);
-            m_gateRejectStreak = 0;
-        } else if (rejected > 0) {
-            m_gateRejectStreak++;
-            if (m_gateRejectStreak == 1 || m_gateRejectStreak % 30 == 0) {
-                qWarning() << "[StreamProcessor] 本帧检测全部落在卡尔曼测量门限外，按丢失处理，连续"
-                           << m_gateRejectStreak << "帧，被拒候选" << rejected << "个";
-            }
-        }
-    }
+        const qint64 timestampNs = m_templateTimestamp.nsecsElapsed();
 
-    // ── ④½ 绘制检测框 ──
-    if (m_drawBoxes && !detections.empty()) {
-        if (m_trackSingleTarget && bestDet) {
-            // 单目标模式：只画最高置信度目标
-            drawDetections(frame, {*bestDet});
+        TrackResult result;
+        bool initializedThisFrame = false;
+        if (m_templateTrackRequestPending) {
+            m_templateTrackRequestPending = false;
+            const cv::Point2f center(
+                        static_cast<float>(m_templateRequestCenterX),
+                        static_cast<float>(m_templateRequestCenterY));
+            const cv::Rect2f selectedBox(
+                        center.x - m_templateRequestWidth * 0.5f,
+                        center.y - m_templateRequestHeight * 0.5f,
+                        static_cast<float>(m_templateRequestWidth),
+                        static_cast<float>(m_templateRequestHeight));
+            if (!m_templateTracker.initialize(gray, selectedBox, timestampNs)) {
+                m_templateTrackingActive = false;
+                result.status = TrackStatus::Lost;
+                result.confidence = 0.0f;
+                result.frameTimestampNs = timestampNs;
+                emit errorOccurred(
+                            QStringLiteral("模板跟踪初始化失败：框选区域无效或小于最小目标尺寸"));
+            } else {
+                initializedThisFrame = true;
+                result = m_templateTracker.process(gray, timestampNs);
+            }
         } else {
-            // 多目标模式：画全部检测结果
-            drawDetections(frame, detections);
+            result = m_templateTracker.process(gray, timestampNs);
         }
-    }
 
-    // ── ④¾ 卡尔曼滤波：消除检测框抖动，输出平滑坐标 ──
-    {
+        if (result.status == TrackStatus::Lost) {
+            // Lost 后不自动全画面重检测，停止模板入口并等待用户重新框选。
+            m_templateTrackingActive = false;
+        }
+
+        if (m_templateTracker.isInitialized()) {
+            drawTemplateTrack(frame, result);
+        }
+        publishTemplateTrack(result);
+
+        if (initializedThisFrame && result.status == TrackStatus::Tracking) {
+            qDebug() << "[StreamProcessor] template tracking initialized at"
+                     << cvRound(result.center.x) << cvRound(result.center.y)
+                     << "size" << cvRound(result.box.width)
+                     << "x" << cvRound(result.box.height);
+        }
+    } else {
+        // 保留原有 YOLO 外引导检测路径；存在手动模板跟踪时，
+        // 模板路径优先运行，避免两种检测同时争用 D2000 计算资源。
+        if (isModelLoaded()) {
+            m_detector.detect(frame, detections);
+        }
+
+        float trackerDt = 0.0f;
+        if (m_kalmanFirstFrame) {
+            m_kalmanTimer.start();
+            m_kalmanFirstFrame = false;
+        } else {
+            trackerDt = static_cast<float>(m_kalmanTimer.restart()) / 1000.0f;
+        }
+
+        float rawCenterX = -1.0f;
+        float rawCenterY = -1.0f;
+        const OnnxDetection *bestDet = nullptr;
+        if (!detections.empty()) {
+            const bool gateOn = m_tracker.isValid();
+            int rejected = 0;
+            float bestConf = 0.0f;
+            for (const auto &det : detections) {
+                const float cx = static_cast<float>(
+                            det.bbox.x + det.bbox.width / 2);
+                const float cy = static_cast<float>(
+                            det.bbox.y + det.bbox.height / 2);
+                if (gateOn && !m_tracker.gateMeasurement(cx, cy, trackerDt)) {
+                    ++rejected;
+                    continue;
+                }
+                if (det.confidence > bestConf) {
+                    bestConf = det.confidence;
+                    bestDet = &det;
+                }
+            }
+            if (bestDet) {
+                rawCenterX = static_cast<float>(
+                            bestDet->bbox.x + bestDet->bbox.width / 2);
+                rawCenterY = static_cast<float>(
+                            bestDet->bbox.y + bestDet->bbox.height / 2);
+                m_gateRejectStreak = 0;
+            } else if (rejected > 0) {
+                ++m_gateRejectStreak;
+                if (m_gateRejectStreak == 1
+                        || m_gateRejectStreak % 30 == 0) {
+                    qWarning() << "[StreamProcessor] 本帧检测全部落在卡尔曼测量门限外，按丢失处理，连续"
+                               << m_gateRejectStreak << "帧，被拒候选"
+                               << rejected << "个";
+                }
+            }
+        }
+
+        if (m_drawBoxes && !detections.empty()) {
+            if (m_trackSingleTarget && bestDet) {
+                drawDetections(frame, {*bestDet});
+            } else {
+                drawDetections(frame, detections);
+            }
+        }
+
         m_tracker.feed(rawCenterX, rawCenterY, trackerDt);
         m_centerX = static_cast<int>(m_tracker.filteredX());
         m_centerY = static_cast<int>(m_tracker.filteredY());
         emit targetCenterChanged(m_centerX, m_centerY);
     }
 
-    // ── ⑤ 显示缩放（仅影响最终输出，不改变 ONNX 输入分辨率）──
     if (m_displayWidth > 0 && m_displayHeight > 0) {
         cv::resize(frame, frame, cv::Size(m_displayWidth, m_displayHeight),
                    0, 0, cv::INTER_LINEAR);
     }
 
-    // ── ⑥ cv::Mat → QImage 转换 ──
-    // 检测在 top-down 坐标系中进行，回传前再翻转回 bottom-up，
-    // 与 VlcVideoItem 渲染器的纹理映射（首行=画面底部）保持一致
+    // 模板和 YOLO 都在 top-down 图像中计算，显示前恢复 VlcVideoItem
+    // 的 bottom-up 纹理坐标约定。
     cv::flip(frame, frame, 0);
     QImage img = cvMatToQImage(frame);
-
-    // ── ⑦ 回传 VlcVideoItem 显示 + 对外广播 ──
     if (!img.isNull()) {
         if (m_videoSource) {
             m_videoSource->submitProcessedFrame(img);
@@ -403,23 +550,15 @@ void StreamProcessor::processFrame() {
         emit frameReady(img);
     }
 
-    // 无论是否有检测结果都广播，便于外部区分“无目标”和“无新帧”
-    emit detectionsReady(detections);
-
-    // ── ⑧ 帧率控制：按实际耗时动态调节 ──
-    //  耗时 < 目标间隔 → 等剩余时间，精准控帧
-    //  耗时 ≥ 目标间隔 → 立即下一帧，不积压
-    
-    // stop() 可能在处理过程中被调用，退出前不再重启定时器
-    if (!m_running)
-        return;
-
-    int elapsed  = static_cast<int>(frameTimer.elapsed());
-    int remaining = targetInterval - elapsed;
-
-    if (remaining > 0) {
-        m_timer->start(remaining);
-    } else {
-        m_timer->start(0);  // 已超时，立即进入下一轮
+    if (!templateActive) {
+        emit detectionsReady(detections);
     }
+
+    if (!m_running) {
+        return;
+    }
+
+    const int elapsed = static_cast<int>(frameTimer.elapsed());
+    const int remaining = targetInterval - elapsed;
+    m_timer->start(remaining > 0 ? remaining : 0);
 }

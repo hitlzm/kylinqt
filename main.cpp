@@ -20,6 +20,7 @@
 #include "vlcvideo/VlcVideoItem.h"
 #include "vlcvideo/VlcFrameItem.h"
 #include "opencv/streamprocessor.h"
+#include "opencv/targettrackingcontroller.h"
 #include "handle/myhandle.h"
 #include "ModeControl/ModeController.h"
 #include "log/LogManager.h"
@@ -77,6 +78,7 @@ int main(int argc, char *argv[])
     qRegisterMetaType<ProgramAxisCommandHex>("ProgramAxisCommandHex");
     qRegisterMetaType<StatusFeedbackHex>("StatusFeedbackHex");
     qRegisterMetaType<TrackingCorrectionCmdHex>("TrackingCorrectionCmdHex");
+    qRegisterMetaType<TrackResult>("TrackResult");
     qRegisterMetaType<ProgramTrackingPoint>("ProgramTrackingPoint");
     qRegisterMetaType<QVector<ProgramTrackingPoint>>(
                 "QVector<ProgramTrackingPoint>");
@@ -111,6 +113,8 @@ int main(int argc, char *argv[])
     // 数据保存控制器（方案 C：图像/激光串口原始数据 txt + 转台周期状态帧 csv
     //                  + 视频 record-file 录 TS → ffmpeg 转 MP4）
     DataRecorder *dataRecorder = new DataRecorder(&app);
+    TargetTrackingController *targetTracker =
+            new TargetTrackingController(&app);
 
     // ═══ 工作线程对象：只处理串口 I/O ═══
     SerialPortLaser *laserPort = new SerialPortLaser;       // 无父对象
@@ -164,6 +168,7 @@ int main(int argc, char *argv[])
     // engine.rootContext()->setContextProperty("templateBindingData", templateBindingData);   // 模板装订停用
     engine.rootContext()->setContextProperty("logManager", logManager);
     engine.rootContext()->setContextProperty("dataRecorder", dataRecorder);
+    engine.rootContext()->setContextProperty("targetTracker", targetTracker);
     qmlRegisterType<VlcVideoItem>("VlcVideo", 1, 0, "VlcVideo");
     qmlRegisterType<VlcFrameItem>("VlcVideo", 1, 0, "VlcFrame");
 
@@ -547,6 +552,7 @@ int main(int argc, char *argv[])
         // ── 视频流目标检测：VlcVideoItem → StreamProcessor（工作线程）→ 回传显示 / CCD 目标中心 ──
         streamProc = new StreamProcessor;   // 无父对象，随后移入视频处理线程
         streamThread = new QThread;
+        targetTracker->setProcessor(streamProc);
 
         // 双路视频：按 objectName 明确区分导引头和 CCD，不能再取“第一个”
         // VlcVideoItem。视觉推理固定消费 CCD，录像暂时沿用导引头画面。

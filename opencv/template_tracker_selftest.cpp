@@ -1,0 +1,155 @@
+#include "opencv/targettracker.h"
+
+#include <opencv2/imgproc.hpp>
+
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+
+namespace {
+
+cv::Mat syntheticFrame(const cv::Rect &target, int phase, bool drawTarget)
+{
+    cv::Mat frame(240, 320, CV_8UC1);
+    cv::RNG rng(0x13579 + phase);
+    rng.fill(frame, cv::RNG::NORMAL, 70.0, 12.0);
+
+    if (!drawTarget) {
+        return frame;
+    }
+
+    cv::rectangle(frame, target, cv::Scalar(18), cv::FILLED);
+    cv::rectangle(frame, target, cv::Scalar(238), 1);
+    cv::line(frame,
+             cv::Point(target.x + 3, target.y + target.height - 4),
+             cv::Point(target.x + target.width - 4, target.y + 3),
+             cv::Scalar(225), 2);
+    cv::circle(frame,
+               cv::Point(target.x + target.width / 2,
+                         target.y + target.height / 2),
+               4, cv::Scalar(180), cv::FILLED);
+    return frame;
+}
+
+float centerError(const TrackResult &result, const cv::Rect &target)
+{
+    const float expectedX = target.x + target.width * 0.5f;
+    const float expectedY = target.y + target.height * 0.5f;
+    const float dx = result.center.x - expectedX;
+    const float dy = result.center.y - expectedY;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+void require(bool condition, const char *message)
+{
+    if (!condition) {
+        std::cerr << "FAIL: " << message << '\n';
+        std::exit(1);
+    }
+}
+
+void testMovingTarget()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.maxCoastFrames = 3;
+    tracker.setConfig(config);
+
+    cv::Rect target(80, 100, 24, 24);
+    cv::Mat first = syntheticFrame(target, 0, true);
+    require(tracker.initialize(first, cv::Rect2f(target), 0),
+            "moving target initialization");
+
+    qint64 timestampNs = 0;
+    for (int frameIndex = 0; frameIndex < 20; ++frameIndex) {
+        target.x = 80 + frameIndex * 3;
+        cv::Mat frame = syntheticFrame(target, frameIndex + 1, true);
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+        require(result.status == TrackStatus::Tracking,
+                "moving target remains in tracking state");
+        const float error = centerError(result, target);
+        if (error > 5.0f) {
+            std::cerr << "moving frame " << frameIndex
+                      << " target=(" << target.x << "," << target.y << ")"
+                      << " result=(" << result.center.x << ","
+                      << result.center.y << ")"
+                      << " error=" << error
+                      << " confidence=" << result.confidence
+                      << " appearance=" << result.appearance
+                      << " status=" << TargetTracker::statusName(result.status)
+                      << '\n';
+            require(false, "moving target center follows local SSD peak");
+        }
+        require(result.confidence >= config.acceptConfidence,
+                "moving target confidence passes acceptance threshold");
+    }
+
+    for (int miss = 0; miss < config.maxCoastFrames; ++miss) {
+        cv::Mat frame = syntheticFrame(target, 100 + miss, false);
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+        require(result.status == TrackStatus::Coasting,
+                "missing target uses inertial coasting before lost");
+    }
+
+    cv::Mat missing = syntheticFrame(target, 200, false);
+    timestampNs += 33333333;
+    const TrackResult lost = tracker.process(missing, timestampNs);
+    require(lost.status == TrackStatus::Lost,
+            "coasting limit transitions to lost");
+}
+
+void testStationaryTarget()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.acceptConfidence = 0.50;
+    tracker.setConfig(config);
+
+    cv::Rect target(145, 92, 28, 28);
+    cv::Mat first = syntheticFrame(target, 20, true);
+    require(tracker.initialize(first, cv::Rect2f(target), 0),
+            "stationary target initialization");
+
+    qint64 timestampNs = 0;
+    bool sawNeutralMotion = false;
+    const cv::Mat stationaryFrame = syntheticFrame(target, 20, true);
+    for (int frameIndex = 0; frameIndex < 12; ++frameIndex) {
+        cv::Mat frame = stationaryFrame.clone();
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+        require(result.status == TrackStatus::Tracking,
+                "stationary target is not rejected by motion gate");
+        require(centerError(result, target) <= 2.0f,
+                "stationary target center remains stable");
+        if (std::fabs(result.motionSupport - 0.5f) < 0.01f) {
+            sawNeutralMotion = true;
+        }
+    }
+    if (!sawNeutralMotion) {
+        std::cerr << "stationary target never produced neutral motion support\n";
+        require(false, "zero local motion is represented by neutral support");
+    }
+}
+
+void testInvalidInitialization()
+{
+    TargetTracker tracker;
+    cv::Mat gray(120, 160, CV_8UC1, cv::Scalar(80));
+    require(!tracker.initialize(gray, cv::Rect2f(2, 2, 5, 5), 0),
+            "too-small target is rejected");
+    require(tracker.status() == TrackStatus::Idle,
+            "failed initialization leaves tracker idle");
+}
+
+} // namespace
+
+int main()
+{
+    testMovingTarget();
+    testStationaryTarget();
+    testInvalidInitialization();
+    std::cout << "template_tracker_selftest: PASS\n";
+    return 0;
+}
