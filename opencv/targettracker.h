@@ -13,32 +13,43 @@ struct TrackConfig
 {
     int minTargetSizePx = 8;
     int templateContextPx = 2;
-    int coarseRadiusPx = 2;
+    int fineSearchRadiusPx = 10;
     int minSearchMarginPx = 6;
     int maxSearchMarginPx = 40;
     int recoverySearchMarginPx = 96;
+    double maxPeakToSecondPeakRatio = 0.85;
+    int peakSuppressionRadiusPx = 3;
+    double ambiguousPeakMinMotionSupport = 0.30;
+    double recoveryReverseCosineThreshold = -0.5;
+    double recoveryEvidenceGainThreshold = 0.08;
+    double recoveryDirectionMinSpeedPxPerSec = 10.0;
+    double recoveryLargeJumpPx = 24.0;
+    double recoveryLargeJumpMinMotionSupport = 0.20;
+    double recoveryDirectionConsistencyCosine = 0.80;
     double acceptConfidence = 0.55;
     double updateConfidence = 0.78;
     double minAppearance = 0.35;
     double minAnchorConfirmation = 0.30;
     double updateAnchorConfirmation = 0.50;
+    double appearanceScoreWeight = 0.40;
+    double predictionScoreWeight = 0.30;
+    double motionScoreWeight = 0.30;
     double maxUpdateDisplacementRatio = 0.85;
     double maxVelocityPxPerSec = 1500.0;
     double templateAlpha = 0.10;
     double multiScaleTriggerMargin = 0.10;
     int templateUpdateStableFrames = 3;
-    int maxCoastFrames = 10;
+    int maxCoastFrames = 60;
     int lostFrames = 15;
     bool enableMotionGate = true;
     int motionAssistIntervalFrames = 6;
     double motionAssistWeight = 0.3;
-    int nearStationaryProbeSizePx = 96;
     int nearStationaryTriggerFrames = 6;
     double nearStationaryMaxDisplacementPx = 0.8;
     double nearStationaryMaxVelocityPxPerSec = 10.0;
     int nearStationaryMaxRecenterPx = 12;
     int nearStationaryLargeJumpConfirmFrames = 2;
-    int nearStationaryMotionHoldFrames = 6;
+    int nearStationaryMotionHoldFrames = 12;
     bool enableGmmInitCheck = false;
 };
 
@@ -62,11 +73,16 @@ struct TrackResult
     float appearance = 0.0f;
     float anchorScore = 0.0f;
     float currentScore = 0.0f;
+    float peakUniqueness = 0.0f;
     qint64 frameTimestampNs = 0;
     qint64 processTimeUs = 0;
     bool templateUpdated = false;
     bool motionAssisted = false;
     bool motionJumpRejected = false;
+    bool normalMatchJumpRejected = false;
+    bool recoveryDirectionRejected = false;
+    bool recoveryJumpRejected = false;
+    bool recoveryStepLimited = false;
 };
 
 Q_DECLARE_METATYPE(TrackResult)
@@ -122,8 +138,10 @@ private:
         float motionSupport = 0.5f;
         float confidence = 0.0f;
         float anchorConfirmation = 0.0f;
+        float peakToSecondPeakRatio = 1.0f;
         bool usedAnchor = false;
         bool usedRecovery = false;
+        bool motionEvidenceAvailable = false;
     };
 
     struct MotionEvidence
@@ -148,6 +166,7 @@ private:
     cv::Rect dynamicSearchRect(const cv::Point2f &predictedCenter,
                                float dt,
                                int radiusOverride = -1) const;
+    int nearStationaryProbeSize() const;
     MatchCandidate matchAtScale(const cv::Mat &gray,
                                 const cv::Rect &searchRect,
                                 const cv::Mat &baseTemplate,
@@ -190,6 +209,10 @@ private:
     bool m_hasMotionMask = false;
     cv::Point2f m_lastAcceptedCenter;
     bool m_hasLastAcceptedCenter = false;
+    float m_lastAcceptedAppearance = 0.0f;
+    float m_lastAcceptedMotionSupport = 0.5f;
+    cv::Point2f m_pendingRecoveryDirection;
+    int m_pendingRecoveryFrames = 0;
 
     qint64 m_lastTimestampNs = 0;
     float m_lastDt = 1.0f / 30.0f;

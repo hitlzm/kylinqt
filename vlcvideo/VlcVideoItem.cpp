@@ -26,7 +26,7 @@
 
 static const QLatin1String kCcdRotationUrl(
         "rtsp://admin:abcd1234@192.168.1.68:554/Streaming/Channels/101");
-// 临时测试源：与正式 CCD 使用相同的显示旋转和裁剪。
+// 临时测试源可参与 CCD 框选，但保持原始方向，不套用正式 CCD 的显示旋转。
 static const QLatin1String kTemporaryCcdRotationUrl(
         "rtsp://localhost:8554/live");
 static constexpr qreal kCcdDisplayRotationDegrees = -22.5;
@@ -36,6 +36,11 @@ static bool isKnownCcdStreamUrl(const QString &url)
     return url.compare(kCcdRotationUrl, Qt::CaseInsensitive) == 0
             || url.compare(kTemporaryCcdRotationUrl,
                            Qt::CaseInsensitive) == 0;
+}
+
+static bool isCcdDisplayRotationUrl(const QString &url)
+{
+    return url.compare(kCcdRotationUrl, Qt::CaseInsensitive) == 0;
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -992,8 +997,7 @@ void VlcVideoItem::refreshDisplayRotation()
     const qreal nextDegrees =
             m_ccdSource.load()
             && m_ccdDisplayRotationEnabled
-            && (m_source == kCcdRotationUrl
-                || m_source == kTemporaryCcdRotationUrl)
+            && isCcdDisplayRotationUrl(m_source)
             ? kCcdDisplayRotationDegrees
             : 0.0;
 

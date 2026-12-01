@@ -263,6 +263,7 @@ void StreamProcessor::startTemplateTracking(int centerX,
                                             int boxHeight)
 {
     m_templateTracker.reset();
+    m_templateDisplayFilter.reset();
     m_templateRequestCenterX = centerX;
     m_templateRequestCenterY = centerY;
     m_templateRequestWidth = std::max(1, boxWidth);
@@ -296,6 +297,7 @@ void StreamProcessor::stopTemplateTracking()
     m_templateTrackingActive = false;
     m_templatePassthroughAfterLost = false;
     m_templateTracker.reset();
+    m_templateDisplayFilter.reset();
     m_templateTimestamp.invalidate();
     m_centerX = -1;
     m_centerY = -1;
@@ -395,6 +397,13 @@ void StreamProcessor::processFrame() {
         return;
     }
 
+    static const bool templateTrackLogEnabled = [] {
+        const QByteArray value =
+                qgetenv("KYLIN_TRACK_LOG").trimmed().toLower();
+        return value == "1" || value == "true"
+                || value == "on" || value == "yes";
+    }();
+
     const int targetInterval = std::max(5, 1000 / m_targetFps);
     const bool templateProcessingActive =
             m_templateTrackingActive || m_templateTrackRequestPending;
@@ -473,10 +482,40 @@ void StreamProcessor::processFrame() {
             // 表现为视频画面冻结。
             m_templateTrackingActive = false;
             m_templatePassthroughAfterLost = true;
+            m_templateDisplayFilter.reset();
         }
 
         if (m_templateTracker.isInitialized()) {
-            drawTemplateTrack(frame, result);
+            TrackResult displayResult;
+            if (m_templateDisplayFilter.update(result, &displayResult)) {
+                drawTemplateTrack(frame, displayResult);
+
+                if (templateTrackLogEnabled) {
+                    const QString line = QStringLiteral(
+                                "[TemplateTrack] raw=(%1,%2) "
+                                "display=(%3,%4) confidence=%5 "
+                                "appearance=%6 anchor=%7 peakUniqueness=%8 "
+                                "motionAssist=%9 normalJumpReject=%10 "
+                                "motionJumpRejected=%11 recoveryReject=%12 "
+                                "recoveryJumpReject=%13 "
+                                "recoveryStepLimited=%14")
+                            .arg(cvRound(result.center.x))
+                            .arg(cvRound(result.center.y))
+                            .arg(cvRound(displayResult.center.x))
+                            .arg(cvRound(displayResult.center.y))
+                            .arg(static_cast<double>(result.confidence), 0, 'f', 3)
+                            .arg(static_cast<double>(result.appearance), 0, 'f', 3)
+                            .arg(static_cast<double>(result.anchorScore), 0, 'f', 3)
+                            .arg(static_cast<double>(result.peakUniqueness), 0, 'f', 3)
+                            .arg(result.motionAssisted ? 1 : 0)
+                            .arg(result.normalMatchJumpRejected ? 1 : 0)
+                            .arg(result.motionJumpRejected ? 1 : 0)
+                            .arg(result.recoveryDirectionRejected ? 1 : 0)
+                            .arg(result.recoveryJumpRejected ? 1 : 0)
+                            .arg(result.recoveryStepLimited ? 1 : 0);
+                    qDebug().noquote() << line;
+                }
+            }
         }
         publishTemplateTrack(result);
 

@@ -1,4 +1,5 @@
 #include "opencv/targettracker.h"
+#include "opencv/trackingboxdisplayfilter.h"
 
 #include <opencv2/imgproc.hpp>
 
@@ -74,6 +75,19 @@ float centerError(const TrackResult &result, const cv::Rect &target)
     const float dx = result.center.x - expectedX;
     const float dy = result.center.y - expectedY;
     return std::sqrt(dx * dx + dy * dy);
+}
+
+TrackResult trackedBox(float centerX, float centerY,
+                       float width = 20.0f, float height = 20.0f)
+{
+    TrackResult result;
+    result.status = TrackStatus::Tracking;
+    result.center = cv::Point2f(centerX, centerY);
+    result.box = cv::Rect2f(centerX - width * 0.5f,
+                            centerY - height * 0.5f,
+                            width, height);
+    result.confidence = 0.9f;
+    return result;
 }
 
 void require(bool condition, const char *message)
@@ -172,34 +186,125 @@ void testStationaryTarget()
 void testFastCameraJumpRecovery()
 {
     TargetTracker tracker;
+    TrackConfig config;
+    config.recoverySearchMarginPx = 200;
+    config.recoveryLargeJumpPx = 24;
+    config.recoveryLargeJumpMinMotionSupport = 0.20;
+    config.recoveryDirectionConsistencyCosine = 0.80;
+    tracker.setConfig(config);
+
     cv::Rect initialTarget(68, 104, 26, 26);
-    cv::Mat first = syntheticFrame(initialTarget, 40, true);
+    const cv::Mat background = syntheticFrame(initialTarget, 40, false);
+    cv::Mat first = background.clone();
+    drawSyntheticTarget(first, initialTarget);
     require(tracker.initialize(first, cv::Rect2f(initialTarget), 0),
             "fast-camera target initialization");
 
-    // 模拟镜头连续快速摇动，每帧造成约 75 像素位移，远大于常规搜索窗。
-    for (int jumpIndex = 0; jumpIndex < 3; ++jumpIndex) {
-        cv::Rect jumpedTarget(143 + jumpIndex * 75, 104, 26, 26);
-        cv::Mat jumped = syntheticFrame(
-                    jumpedTarget, 41 + jumpIndex, true);
+    cv::Point2f previousCenter(
+                initialTarget.x + initialTarget.width * 0.5f,
+                initialTarget.y + initialTarget.height * 0.5f);
+    bool sawDeferredRecovery = false;
+    bool sawStepLimitedRecovery = false;
+    for (int jumpIndex = 0; jumpIndex < 4; ++jumpIndex) {
+        const int targetCenterX = 151 + jumpIndex * 30;
+        const cv::Rect jumpedTarget(
+                    targetCenterX - 13, 104, 26, 26);
+        cv::Mat jumped = background.clone();
+        drawSyntheticTarget(jumped, jumpedTarget);
         const TrackResult result = tracker.process(
-                    jumped, static_cast<qint64>(jumpIndex + 1) * 33333333);
-        require(result.status == TrackStatus::Tracking,
-                "expanded recovery search reacquires fast camera jump");
-        const float error = centerError(result, jumpedTarget);
-        if (error > 5.0f) {
-            std::cerr << "jump " << jumpIndex
-                      << " result=(" << result.center.x << ","
-                      << result.center.y << ") error=" << error
-                      << " appearance=" << result.appearance
-                      << " anchor=" << result.anchorScore
-                      << " confidence=" << result.confidence << '\n';
-            require(false,
-                    "recovered target remains on the original target center");
+                    jumped,
+                    static_cast<qint64>(jumpIndex + 1) * 33333333);
+        require(result.status == TrackStatus::Tracking
+                || result.status == TrackStatus::Coasting,
+                "large recovery remains in a safe tracking state");
+
+        if (jumpIndex == 0) {
+            sawDeferredRecovery = result.recoveryJumpRejected;
+            require(result.status == TrackStatus::Coasting,
+                    "first large recovery candidate is deferred");
+        }
+        if (result.recoveryStepLimited) {
+            sawStepLimitedRecovery = true;
+            const float step = cv::norm(result.center - previousCenter);
+            require(step <= config.recoveryLargeJumpPx + 1.0f,
+                    "confirmed recovery chase respects the hard step limit");
         }
         require(!result.templateUpdated,
-                "recovery frame does not overwrite the current template");
+                "recovery chase does not overwrite the current template");
+        previousCenter = result.center;
     }
+
+    require(sawDeferredRecovery,
+            "large recovery requires direction confirmation");
+    require(sawStepLimitedRecovery,
+            "confirmed recovery moves in bounded steps");
+}
+
+void testRecoveryRejectsWeakReverseCandidate()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.enableMotionGate = false;
+    config.maxCoastFrames = 3;
+    tracker.setConfig(config);
+
+    cv::Rect movingTarget(80, 100, 24, 24);
+    const cv::Mat background = syntheticFrame(movingTarget, 500, false);
+    cv::Mat first = background.clone();
+    drawSyntheticTarget(first, movingTarget);
+    require(tracker.initialize(first, cv::Rect2f(movingTarget), 0),
+            "reverse-recovery initialization");
+
+    qint64 timestampNs = 0;
+    for (int frameIndex = 1; frameIndex <= 6; ++frameIndex) {
+        movingTarget.x = 80 + frameIndex * 6;
+        cv::Mat frame = background.clone();
+        drawSyntheticTarget(frame, movingTarget);
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+        require(result.status == TrackStatus::Tracking,
+                "forward target establishes motion direction");
+    }
+
+    const cv::Rect reverseTarget(35, 100, 24, 24);
+    cv::Mat reverseFrame = background.clone();
+    drawSyntheticTarget(reverseFrame, reverseTarget);
+    timestampNs += 33333333;
+    const TrackResult result = tracker.process(reverseFrame, timestampNs);
+    require(result.recoveryDirectionRejected,
+            "weak reverse recovery candidate is rejected");
+    require(result.status == TrackStatus::Coasting,
+            "rejected reverse recovery falls back to Kalman prediction");
+    require(result.center.x > movingTarget.x,
+            "Kalman fallback keeps the original motion direction");
+}
+
+void testRecoveryRejectsUnsupportedLargeJump()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.enableMotionGate = false;
+    config.maxCoastFrames = 3;
+    config.recoveryLargeJumpPx = 40.0;
+    tracker.setConfig(config);
+
+    const cv::Rect initialTarget(70, 100, 24, 24);
+    const cv::Mat background = syntheticFrame(initialTarget, 700, false);
+    cv::Mat first = background.clone();
+    drawSyntheticTarget(first, initialTarget);
+    require(tracker.initialize(first, cv::Rect2f(initialTarget), 0),
+            "unsupported-large-jump initialization");
+
+    const cv::Rect jumpedTarget(145, 100, 24, 24);
+    cv::Mat jumped = background.clone();
+    drawSyntheticTarget(jumped, jumpedTarget);
+    const TrackResult result = tracker.process(jumped, 33333333);
+    require(result.recoveryJumpRejected,
+            "large recovery without motion evidence is rejected");
+    require(result.status == TrackStatus::Coasting,
+            "unsafe large recovery falls back to Kalman prediction");
+    require(result.center.x < jumpedTarget.x,
+            "unsafe recovery does not jump to the distant candidate");
 }
 
 void testMotionAssistParametersAndRecentering()
@@ -208,8 +313,18 @@ void testMotionAssistParametersAndRecentering()
     TrackConfig config = tracker.config();
     require(config.motionAssistIntervalFrames == 6,
             "motion assist defaults to every 6 frames");
+    require(config.fineSearchRadiusPx == 10,
+            "fine search defaults to a 10 px peak neighborhood");
+    require(std::fabs(config.maxPeakToSecondPeakRatio - 0.85) < 1.0e-9,
+            "peak ambiguity ratio defaults to 0.85");
     require(std::fabs(config.motionAssistWeight - 0.30) < 1.0e-9,
             "motion assist default weight is 0.30");
+    require(std::fabs(config.appearanceScoreWeight - 0.40) < 1.0e-9,
+            "appearance score weight defaults to 0.40");
+    require(std::fabs(config.predictionScoreWeight - 0.30) < 1.0e-9,
+            "prediction score weight defaults to 0.30");
+    require(std::fabs(config.motionScoreWeight - 0.30) < 1.0e-9,
+            "motion score weight defaults to 0.30");
 
     cv::Rect selectedArea(50, 40, 64, 48);
     cv::Rect car(60, 58, 8, 8);
@@ -250,7 +365,6 @@ void testNearStationaryProbeReacquiresAndRecenters()
     TrackConfig config;
     config.motionAssistIntervalFrames = 0;
     config.nearStationaryTriggerFrames = 2;
-    config.nearStationaryProbeSizePx = 96;
     config.nearStationaryMaxRecenterPx = 12;
     tracker.setConfig(config);
 
@@ -300,7 +414,6 @@ void testNearStationaryLargeJumpWaitsForConfirmation()
     TrackConfig config;
     config.motionAssistIntervalFrames = 0;
     config.nearStationaryTriggerFrames = 2;
-    config.nearStationaryProbeSizePx = 96;
     config.nearStationaryMaxDisplacementPx = 1.5;
     config.nearStationaryMaxVelocityPxPerSec = 30.0;
     config.nearStationaryMaxRecenterPx = 2;
@@ -322,8 +435,21 @@ void testNearStationaryLargeJumpWaitsForConfirmation()
         drawSimilarTarget(frame, target);
         timestampNs += 33333333;
         const TrackResult result = tracker.process(frame, timestampNs);
-        require(result.status == TrackStatus::Tracking,
-                "large motion jump keeps normal tracking active");
+        if (result.status != TrackStatus::Tracking) {
+            std::cerr << "large-jump frame " << frameIndex
+                      << " status=" << TargetTracker::statusName(result.status)
+                      << " confidence=" << result.confidence
+                      << " appearance=" << result.appearance
+                      << " anchor=" << result.anchorScore
+                      << " peakUniqueness=" << result.peakUniqueness
+                      << " normalJumpReject="
+                      << result.normalMatchJumpRejected
+                      << " recoveryJumpReject="
+                      << result.recoveryJumpRejected << '\n';
+        }
+        require(result.status == TrackStatus::Tracking
+                || result.status == TrackStatus::Coasting,
+                "ambiguous large motion remains in a safe tracking state");
         sawRejectedMotion = sawRejectedMotion
                 || result.motionJumpRejected;
         if (result.motionJumpRejected) {
@@ -341,7 +467,6 @@ void testNearStationarySustainedMotionResumesTracking()
     TrackConfig config;
     config.motionAssistIntervalFrames = 0;
     config.nearStationaryTriggerFrames = 2;
-    config.nearStationaryProbeSizePx = 96;
     config.nearStationaryMaxDisplacementPx = 1.5;
     config.nearStationaryMaxVelocityPxPerSec = 30.0;
     config.nearStationaryMaxRecenterPx = 4;
@@ -370,8 +495,9 @@ void testNearStationarySustainedMotionResumesTracking()
         drawSimilarTarget(frame, target);
         timestampNs += 33333333;
         const TrackResult result = tracker.process(frame, timestampNs);
-        require(result.status == TrackStatus::Tracking,
-                "sustained same-color motion remains tracked");
+        require(result.status == TrackStatus::Tracking
+                || result.status == TrackStatus::Coasting,
+                "sustained same-color motion avoids an ambiguous match");
         sawRejectedMotion = sawRejectedMotion
                 || result.motionJumpRejected;
         sawMotionReacquisition = sawMotionReacquisition
@@ -392,6 +518,161 @@ void testNearStationarySustainedMotionResumesTracking()
             "sustained motion keeps the motion probe active after recentering");
 }
 
+void testTrackingBoxDisplayFilter()
+{
+    TrackingBoxDisplayConfig config;
+    config.updateThresholdPx = 3.0f;
+    config.maxHoldFrames = 12;
+    TrackingBoxDisplayFilter filter(config);
+    TrackResult display;
+
+    TrackResult source = trackedBox(100.0f, 100.0f);
+    require(filter.update(source, &display),
+            "first display box is committed immediately");
+    require(std::fabs(display.center.x - 100.0f) <= 1.0e-6f,
+            "first display box uses the current tracking center");
+
+    source = trackedBox(102.0f, 100.0f);
+    require(filter.update(source, &display),
+            "small display change is accepted");
+    require(std::fabs(display.center.x - 102.0f) <= 1.0e-6f,
+            "small display change updates immediately");
+
+    source = trackedBox(112.0f, 100.0f);
+    source.confidence = 0.7f;
+    require(filter.update(source, &display),
+            "large display change keeps a drawable box");
+    require(std::fabs(display.center.x - 102.0f) <= 1.0e-6f,
+            "large display change holds the previous box");
+
+    source = trackedBox(104.0f, 100.0f);
+    source.confidence = 0.6f;
+    require(filter.update(source, &display),
+            "small change during hold is accepted");
+    require(std::fabs(display.center.x - 104.0f) <= 1.0e-6f,
+            "small change during hold commits immediately");
+    require(std::fabs(display.confidence - 0.6f) <= 1.0e-6f,
+            "committed box keeps current tracking metadata");
+
+    filter.reset();
+    source = trackedBox(100.0f, 100.0f);
+    require(filter.update(source, &display),
+            "timeout test starts from a committed box");
+    for (int frame = 1; frame <= config.maxHoldFrames; ++frame) {
+        source = trackedBox(120.0f, 100.0f);
+        require(filter.update(source, &display),
+                "held display frame remains drawable");
+        if (frame < config.maxHoldFrames) {
+            require(std::fabs(display.center.x - 100.0f) <= 1.0e-6f,
+                    "large change remains held before timeout");
+        }
+    }
+    require(std::fabs(display.center.x - 120.0f) <= 1.0e-6f,
+            "large display change commits at the hold timeout");
+
+    filter.reset();
+    source = trackedBox(100.0f, 100.0f);
+    source.confidence = 0.9f;
+    require(filter.update(source, &display),
+            "confidence-gated timeout starts from a committed box");
+    for (int frame = 1; frame <= config.maxHoldFrames; ++frame) {
+        source = trackedBox(120.0f + frame * 5.0f, 100.0f);
+        source.confidence = 0.5f;
+        require(filter.update(source, &display),
+                "low-confidence candidate remains drawable");
+    }
+    require(std::fabs(display.center.x - 100.0f) <= 1.0e-6f,
+            "timeout does not commit a lower-confidence unstable candidate");
+
+    source = trackedBox(180.0f, 100.0f);
+    source.confidence = 0.5f;
+    require(filter.update(source, &display),
+            "stable low-confidence position remains drawable");
+    require(std::fabs(display.center.x - 180.0f) <= 1.0e-6f,
+            "two consecutive stable positions commit after timeout");
+
+    filter.reset();
+    source = trackedBox(100.0f, 100.0f);
+    require(filter.update(source, &display),
+            "size-change test starts from a committed box");
+    source = trackedBox(100.0f, 100.0f, 26.0f, 20.0f);
+    require(filter.update(source, &display),
+            "large size change keeps a drawable box");
+    require(std::fabs(display.box.width - 20.0f) <= 1.0e-6f,
+            "large size change holds the previous box");
+}
+
+void testAmbiguousPeakRejected()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.enableMotionGate = false;
+    config.motionAssistIntervalFrames = 0;
+    config.maxCoastFrames = 3;
+    tracker.setConfig(config);
+
+    cv::Mat uniform(180, 260, CV_8UC1, cv::Scalar(90));
+    const cv::Rect target(90, 70, 24, 24);
+    require(tracker.initialize(uniform, cv::Rect2f(target), 0),
+            "ambiguous-peak initialization");
+
+    const TrackResult result = tracker.process(uniform, 33333333);
+    require(result.status == TrackStatus::Coasting,
+            "uniform template with tied peaks is not accepted");
+    require(result.peakUniqueness < 0.15f,
+            "tied template peaks report low uniqueness");
+}
+
+void testNormalMatchAbsoluteDisplacementGate()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.enableMotionGate = false;
+    config.motionAssistIntervalFrames = 0;
+    config.minSearchMarginPx = 20;
+    config.maxSearchMarginPx = 30;
+    config.recoverySearchMarginPx = 96;
+    config.recoveryLargeJumpPx = 12.0;
+    config.maxPeakToSecondPeakRatio = 1.0;
+    config.acceptConfidence = 0.50;
+    config.maxCoastFrames = 3;
+    tracker.setConfig(config);
+
+    const cv::Rect initialTarget(80, 100, 24, 24);
+    const cv::Mat background = syntheticFrame(initialTarget, 900, false);
+    cv::Mat first = background.clone();
+    drawSyntheticTarget(first, initialTarget);
+    require(tracker.initialize(first, cv::Rect2f(initialTarget), 0),
+            "normal displacement gate initialization");
+
+    const cv::Rect jumpedTarget(initialTarget.x + 20,
+                                initialTarget.y,
+                                initialTarget.width,
+                                initialTarget.height);
+    cv::Mat jumped = background.clone();
+    drawSyntheticTarget(jumped, jumpedTarget);
+    const TrackResult result = tracker.process(jumped, 33333333);
+
+    if (!result.normalMatchJumpRejected) {
+        std::cerr << "normal gate status="
+                  << TargetTracker::statusName(result.status)
+                  << " confidence=" << result.confidence
+                  << " appearance=" << result.appearance
+                  << " anchor=" << result.anchorScore
+                  << " peakUniqueness=" << result.peakUniqueness
+                  << " recoveryJumpReject="
+                  << result.recoveryJumpRejected << '\n';
+    }
+    require(result.normalMatchJumpRejected,
+            "normal match exceeding the absolute step is rejected");
+    require(result.status == TrackStatus::Coasting,
+            "normal large jump falls back to recovery safety policy");
+    require(!result.recoveryStepLimited,
+            "unconfirmed normal large jump is not applied");
+    require(result.center.x < jumpedTarget.x,
+            "normal large jump does not move directly to the candidate");
+}
+
 void testInvalidInitialization()
 {
     TargetTracker tracker;
@@ -409,10 +690,15 @@ int main()
     testMovingTarget();
     testStationaryTarget();
     testFastCameraJumpRecovery();
+    testRecoveryRejectsWeakReverseCandidate();
+    testRecoveryRejectsUnsupportedLargeJump();
     testMotionAssistParametersAndRecentering();
     testNearStationaryProbeReacquiresAndRecenters();
     testNearStationaryLargeJumpWaitsForConfirmation();
     testNearStationarySustainedMotionResumesTracking();
+    testTrackingBoxDisplayFilter();
+    testAmbiguousPeakRejected();
+    testNormalMatchAbsoluteDisplacementGate();
     testInvalidInitialization();
     std::cout << "template_tracker_selftest: PASS\n";
     return 0;

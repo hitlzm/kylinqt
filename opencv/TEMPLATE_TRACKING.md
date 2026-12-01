@@ -19,16 +19,21 @@
 - 搜索窗跟随预测中心移动，半径取基础边距和两倍帧间位移中的较大约束，并限制在 6 至 40 像素。
 - 默认每 6 帧在锁定框附近执行一次局部运动辅助：先对帧差做 3×3 高斯模糊，再提取小面积变化区域的包围中心。
 - 运动中心与上次确认中心按 `motionAssistWeight = 0.30` 生成辅助搜索中心；运动只参与搜索窗和候选评分，不再直接改写模板匹配得到的框位置。运动辅助帧及其后数帧冻结模板更新。
-- 跟踪中心连续 6 帧位移不超过 0.8 像素、速度不超过 10 像素/秒时视为近静止。此后每帧在锁定中心周围 `nearStationaryProbeSizePx = 96` 的 96×96 区域内检查局部帧差。
+- 显示框与跟踪计算解耦：中心或尺寸变化不超过 `updateThresholdPx = 3` 时立即显示；大幅变化先保持旧框。等待期间出现小偏差会立即提交；`maxHoldFrames = 12` 帧到期后，只有当前置信度不低于已显示结果，或候选新位置连续两帧落在阈值范围内才提交，否则继续保留旧框。实际跟踪结果和外引导中心仍逐帧更新。
+- 跟踪中心连续 6 帧位移不超过 0.8 像素、速度不超过 10 像素/秒时视为近静止。此后每帧在锁定中心周围检查局部帧差，探针边长实时取框选框宽、高中较大值的 2 倍，例如 `64×48` 的框使用 `128×128` 探针。
 - 近静止邻域找到尺寸合理的小面积运动区域后，跳变不超过 `nearStationaryMaxRecenterPx = 12` 时直接重设中心并将 Kalman 位置对齐、速度清零。单帧跳变超限时先拒绝；超限运动连续 `nearStationaryLargeJumpConfirmFrames = 2` 帧出现后，确认目标持续运动，但每帧最多向运动中心移动 12 像素，避免冻结在同色背景处。成功重定位后在 `nearStationaryMotionHoldFrames = 6` 帧内保持运动探针激活，以便持续跟随。
 - 邻域运动像素过少、超过局部区域面积 45%，或运动包围尺寸大于目标尺寸 2.4 倍时不触发重定中心，以抑制镜头抖动、光照突变和背景大面积变化。
 - 常规搜索未通过置信度验收时，额外使用 96 像素恢复窗，并同时尝试 Kalman 预测中心和上次确认中心。恢复帧不会更新模板。
-- `TM_SQDIFF_NORMED` 先做半分辨率粗搜索，再在峰值附近做全分辨率细搜索。
+- 普通模板匹配同样执行绝对位移门控：相对上次确认中心超过 `recoveryLargeJumpPx = 24` 的候选不能直接采用，必须转入恢复搜索完成方向和连续帧确认。
+- 恢复搜索和快速跳变确认分开处理。恢复候选相对上一确认中心与 Kalman 速度明显反向，且外观和局部运动支持均没有显著提升时，候选会被拒绝，继续使用 Kalman 预测中心及原运动方向；只有位移超过正常更新范围时才确认快速跳变并重置 Kalman 速度和位置。
+- 大位移恢复候选还必须具有有效运动掩膜，且候选区域的运动支持度不低于 `recoveryLargeJumpMinMotionSupport = 0.20`；否则即使同色背景纹理的外观分数很高，也不会被接受。位移超过硬上限 `recoveryLargeJumpPx = 24` 时，第一帧只登记方向，不改变框位置；连续两帧方向余弦不低于 `recoveryDirectionConsistencyCosine = 0.80` 且运动支持度达标后，才允许每帧最多移动 24 像素逐步追赶，完整远距候选不会一次采用。
+- `TM_SQDIFF_NORMED` 先做半分辨率粗搜索，再在粗峰值周围 ±10 像素做全分辨率细搜索，避免粗定位的小误差导致正确峰无法进入细搜索。
+- 粗搜索和细搜索都检查模板峰唯一性：抑制最优峰周围 `peakSuppressionRadiusPx` 像素后寻找次优峰，最优误差与次优误差之比不得超过 `maxPeakToSecondPeakRatio = 0.85`。超过该比值时只有局部运动支持度达到 `ambiguousPeakMinMotionSupport = 0.30` 才允许消歧，否则不接受任意一个等价峰。
 - 正常状态只使用 1.0 尺度；外观分数接近接受阈值时增加 0.9 和 1.1 尺度候选。
 - 基准模板始终保留，当前模板只在高置信度、非惯性帧中按 0.10 系数更新。
 - 当前模板更新还要求原基准模板确认、连续稳定 3 帧、预测位置可信且帧间位移未超过目标尺寸的 0.85 倍。快速摇镜恢复帧只用于重新定位，不用于学习新外观。
-- 综合置信度权重为外观 0.60、预测位置 0.30、局部运动 0.10。
-- 连续低置信度进入 `Coasting`，超过 10 帧进入 `Lost`。目标停顿时局部运动分数取中性值 0.5，不会因帧差为零而丢失。
+- 综合置信度权重为外观 0.40、预测位置 0.30、局部运动 0.30，分别由 `appearanceScoreWeight`、`predictionScoreWeight`、`motionScoreWeight` 配置；三项会自动归一化。
+- 连续低置信度进入 `Coasting`，超过 60 帧进入 `Lost`。目标停顿时局部运动分数取中性值 0.5，不会因帧差为零而丢失。
 - 进入 `Lost` 后停止模板匹配，但继续回传实时原始帧；用户重新框选前视频保持播放，不会冻结在最后一张处理帧。
 
 ## 主要文件
@@ -36,9 +41,12 @@
 - `opencv/targettracker.*`：算法引擎和状态机。
 - `opencv/targettrackingcontroller.*`：QML 与视频工作线程之间的异步桥。
 - `opencv/streamprocessor.*`：单次灰度转换、帧调度、跟踪结果绘制和 CCD 中心输出。
+- `opencv/trackingboxdisplayfilter.h`：只控制显示框提交时刻，不参与跟踪计算。
 - `vlcvideo/VlcVideoItem.*`：CCD 视频框选和带旋转/裁剪的坐标映射。
 - `opencv/template_tracker_selftest.cpp`：运动、停顿、惯性和丢失状态测试。
 
-默认参数位于 `TrackConfig`。如果目标在框内的典型最大偏移不是 48 像素，可调整 `nearStationaryProbeSizePx`；N 越大，允许搜索的邻域越宽，但帧差处理开销也越高。连续静止判定阈值可通过 `nearStationaryTriggerFrames`、`nearStationaryMaxDisplacementPx` 和 `nearStationaryMaxVelocityPxPerSec` 调整。运动重捕获的最大单帧步长通过 `nearStationaryMaxRecenterPx` 调整；超限确认帧数和重捕获后的持续探针帧数分别通过 `nearStationaryLargeJumpConfirmFrames`、`nearStationaryMotionHoldFrames` 调整。
+设置环境变量 `KYLIN_TRACK_LOG=1` 后，跟踪过程中每帧输出原始中心、显示中心、置信度、外观分数、基准确认分数、峰值唯一性、运动辅助标志、普通匹配跳变拒绝标志、跳变拒绝标志、恢复方向拒绝标志、大位移恢复拒绝标志和限步恢复标志。
+
+默认参数位于 `TrackConfig`。运动探针尺寸不再使用固定像素值，而是按当前框选框尺寸自动计算。连续静止判定阈值可通过 `nearStationaryTriggerFrames`、`nearStationaryMaxDisplacementPx` 和 `nearStationaryMaxVelocityPxPerSec` 调整。运动重捕获的最大单帧步长通过 `nearStationaryMaxRecenterPx` 调整；超限确认帧数和重捕获后的持续探针帧数分别通过 `nearStationaryLargeJumpConfirmFrames`、`nearStationaryMotionHoldFrames` 调整。
 
 真实视频上应先校准接受阈值、更新阈值、搜索最大半径和 N×N 邻域尺寸，再在飞腾 D2000 上测量单帧 p50/p95；桌面平台结果不能替代目标机性能数据。

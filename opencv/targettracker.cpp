@@ -30,6 +30,49 @@ bool isFinitePositive(float value)
     return std::isfinite(value) && value > 0.0f;
 }
 
+double minimumOutsideSquare(const cv::Mat &values,
+                            const cv::Point &center,
+                            int suppressionRadius)
+{
+    if (values.empty()) {
+        return std::numeric_limits<double>::infinity();
+    }
+
+    cv::Mat suppressed = values.clone();
+    const int radius = std::max(0, suppressionRadius);
+    cv::Rect suppressedRect(center.x - radius,
+                            center.y - radius,
+                            radius * 2 + 1,
+                            radius * 2 + 1);
+    suppressedRect &= cv::Rect(0, 0, suppressed.cols, suppressed.rows);
+    if (!suppressedRect.empty()) {
+        suppressed(suppressedRect).setTo(
+                    std::numeric_limits<float>::max());
+    }
+
+    double minimum = std::numeric_limits<double>::infinity();
+    cv::minMaxLoc(suppressed, &minimum, nullptr, nullptr, nullptr);
+    return minimum;
+}
+
+float peakToSecondPeakRatio(double bestValue, double secondValue)
+{
+    if (!std::isfinite(bestValue) || bestValue < 0.0) {
+        bestValue = 0.0;
+    }
+    if (!std::isfinite(secondValue)) {
+        return 0.0f;
+    }
+    secondValue = std::max(0.0, secondValue);
+
+    constexpr double epsilon = 1.0e-9;
+    if (secondValue <= epsilon) {
+        // 两个零误差峰等价，不能把任意一个当作唯一解。
+        return bestValue <= epsilon ? 1.0f : 0.0f;
+    }
+    return clamp01(static_cast<float>(bestValue / secondValue));
+}
+
 } // namespace
 
 TargetTracker::TargetTracker()
@@ -42,13 +85,38 @@ void TargetTracker::setConfig(const TrackConfig &config)
     m_config = config;
     m_config.minTargetSizePx = std::max(2, m_config.minTargetSizePx);
     m_config.templateContextPx = std::max(0, m_config.templateContextPx);
-    m_config.coarseRadiusPx = std::max(0, m_config.coarseRadiusPx);
+    m_config.fineSearchRadiusPx =
+            std::max(0, m_config.fineSearchRadiusPx);
     m_config.minSearchMarginPx = std::max(0, m_config.minSearchMarginPx);
     m_config.maxSearchMarginPx = std::max(m_config.minSearchMarginPx,
                                           m_config.maxSearchMarginPx);
     m_config.recoverySearchMarginPx = std::max(
                 m_config.maxSearchMarginPx,
                 m_config.recoverySearchMarginPx);
+    m_config.maxPeakToSecondPeakRatio = clamp01(
+                static_cast<float>(
+                    m_config.maxPeakToSecondPeakRatio));
+    m_config.peakSuppressionRadiusPx =
+            std::max(0, m_config.peakSuppressionRadiusPx);
+    m_config.ambiguousPeakMinMotionSupport = clamp01(
+                static_cast<float>(
+                    m_config.ambiguousPeakMinMotionSupport));
+    m_config.recoveryReverseCosineThreshold = std::max(
+                -1.0, std::min(1.0,
+                               m_config.recoveryReverseCosineThreshold));
+    m_config.recoveryEvidenceGainThreshold = clamp01(
+                static_cast<float>(
+                    m_config.recoveryEvidenceGainThreshold));
+    m_config.recoveryDirectionMinSpeedPxPerSec = std::max(
+                0.0, m_config.recoveryDirectionMinSpeedPxPerSec);
+    m_config.recoveryLargeJumpPx = std::max(
+                0.0, m_config.recoveryLargeJumpPx);
+    m_config.recoveryLargeJumpMinMotionSupport = clamp01(
+                static_cast<float>(
+                    m_config.recoveryLargeJumpMinMotionSupport));
+    m_config.recoveryDirectionConsistencyCosine = std::max(
+                -1.0, std::min(1.0,
+                               m_config.recoveryDirectionConsistencyCosine));
     m_config.acceptConfidence = clamp01(
                 static_cast<float>(m_config.acceptConfidence));
     m_config.updateConfidence = clamp01(
@@ -59,6 +127,24 @@ void TargetTracker::setConfig(const TrackConfig &config)
                 static_cast<float>(m_config.minAnchorConfirmation));
     m_config.updateAnchorConfirmation = clamp01(
                 static_cast<float>(m_config.updateAnchorConfirmation));
+    m_config.appearanceScoreWeight = clamp01(
+                static_cast<float>(m_config.appearanceScoreWeight));
+    m_config.predictionScoreWeight = clamp01(
+                static_cast<float>(m_config.predictionScoreWeight));
+    m_config.motionScoreWeight = clamp01(
+                static_cast<float>(m_config.motionScoreWeight));
+    const double scoreWeightSum = m_config.appearanceScoreWeight
+            + m_config.predictionScoreWeight
+            + m_config.motionScoreWeight;
+    if (scoreWeightSum > 1.0e-9) {
+        m_config.appearanceScoreWeight /= scoreWeightSum;
+        m_config.predictionScoreWeight /= scoreWeightSum;
+        m_config.motionScoreWeight /= scoreWeightSum;
+    } else {
+        m_config.appearanceScoreWeight = 0.40;
+        m_config.predictionScoreWeight = 0.30;
+        m_config.motionScoreWeight = 0.30;
+    }
     m_config.maxUpdateDisplacementRatio = std::max(
                 0.0, m_config.maxUpdateDisplacementRatio);
     m_config.maxVelocityPxPerSec = std::max(
@@ -73,8 +159,6 @@ void TargetTracker::setConfig(const TrackConfig &config)
                 0, m_config.motionAssistIntervalFrames);
     m_config.motionAssistWeight = clamp01(
                 static_cast<float>(m_config.motionAssistWeight));
-    m_config.nearStationaryProbeSizePx = std::max(
-                16, m_config.nearStationaryProbeSizePx);
     m_config.nearStationaryTriggerFrames = std::max(
                 1, m_config.nearStationaryTriggerFrames);
     m_config.nearStationaryMaxDisplacementPx = std::max(
@@ -120,6 +204,10 @@ void TargetTracker::reset()
     m_hasMotionMask = false;
     m_lastAcceptedCenter = cv::Point2f();
     m_hasLastAcceptedCenter = false;
+    m_lastAcceptedAppearance = 0.0f;
+    m_lastAcceptedMotionSupport = 0.5f;
+    m_pendingRecoveryDirection = cv::Point2f();
+    m_pendingRecoveryFrames = 0;
     m_lastTimestampNs = 0;
     m_lastDt = kDefaultDtSec;
     m_coastFrames = 0;
@@ -193,6 +281,8 @@ bool TargetTracker::initialize(const cv::Mat &gray,
     resetKalman(targetCenter);
     m_lastAcceptedCenter = targetCenter;
     m_hasLastAcceptedCenter = true;
+    m_lastAcceptedAppearance = 1.0f;
+    m_lastAcceptedMotionSupport = 0.5f;
     m_status = TrackStatus::Tracking;
     return true;
 }
@@ -232,6 +322,8 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
     cv::Mat predicted = m_kalman.predict();
     const cv::Point2f predictedCenter(predicted.at<float>(0),
                                       predicted.at<float>(1));
+    const cv::Point2f predictedVelocity(predicted.at<float>(2),
+                                        predicted.at<float>(3));
 
     const float predictedSpeed = std::max(
                 std::fabs(m_kalman.statePost.at<float>(2)),
@@ -265,7 +357,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
     }
     cv::Rect motionProbeRect;
     if (nearStationary) {
-        const int probeSize = m_config.nearStationaryProbeSizePx;
+        const int probeSize = nearStationaryProbeSize();
         motionProbeRect = clampRectToImage(
                     cv::Rect(cvRound(m_lastAcceptedCenter.x - probeSize * 0.5f),
                              cvRound(m_lastAcceptedCenter.y - probeSize * 0.5f),
@@ -285,8 +377,39 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                 && candidate.confidence >= m_config.acceptConfidence
                 && candidate.appearance >= m_config.minAppearance
                 && candidate.anchorConfirmation
-                   >= m_config.minAnchorConfirmation;
+                   >= m_config.minAnchorConfirmation
+                && (candidate.peakToSecondPeakRatio
+                    <= static_cast<float>(
+                        m_config.maxPeakToSecondPeakRatio)
+                    || (candidate.motionEvidenceAvailable
+                        && candidate.motionSupport
+                           >= static_cast<float>(
+                               m_config.ambiguousPeakMinMotionSupport)));
     };
+
+    bool normalMatchJumpRejected = false;
+    const auto exceedsNormalMatchGate =
+            [this](const MatchCandidate &candidate) {
+        if (!candidate.valid || !m_hasLastAcceptedCenter
+                || candidate.targetBox.width <= 0.0f
+                || candidate.targetBox.height <= 0.0f) {
+            return false;
+        }
+        const cv::Point2f candidateCenter(
+                    candidate.targetBox.x
+                    + candidate.targetBox.width * 0.5f,
+                    candidate.targetBox.y
+                    + candidate.targetBox.height * 0.5f);
+        return cv::norm(candidateCenter - m_lastAcceptedCenter)
+                > static_cast<float>(
+                    m_config.recoveryLargeJumpPx);
+    };
+    if (isAccepted(best) && exceedsNormalMatchGate(best)) {
+        // 普通搜索不是大位移豁免通道。超过绝对步长限制后清空候选，
+        // 由下方恢复搜索执行方向、运动证据和连续帧确认。
+        best = MatchCandidate();
+        normalMatchJumpRejected = true;
+    }
 
     bool usedMotionAssist = false;
     bool motionRecentered = false;
@@ -304,7 +427,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         const MotionEvidence motion = motionEvidenceNear(
                     m_lastAcceptedCenter, m_targetSize,
                     nearStationary
-                    ? m_config.nearStationaryProbeSizePx
+                    ? nearStationaryProbeSize()
                     : periodicProbeSize);
         if (motion.valid) {
             const bool regularBestAccepted = isAccepted(best);
@@ -423,7 +546,11 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
     // 验收时扩大搜索，并同时尝试“Kalman 预测中心”和“上次确认中心”，
     // 防止预测速度过大导致搜索窗越跑越偏。
     bool usedRecoverySearch = false;
+    bool recoveryDirectionRejected = false;
+    bool recoveryJumpRejected = false;
+    bool recoveryStepLimited = false;
     if (!isAccepted(best) && !motionOnlyAccepted) {
+        const MatchCandidate normalBest = best;
         const int recoveryRadius = clampInt(
                     std::max(searchRadius * 2,
                              m_config.recoverySearchMarginPx),
@@ -435,6 +562,84 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                     gray, predictedRecoveryRect, predictedCenter,
                     static_cast<float>(recoveryRadius), true, true,
                     motionProbeRect);
+
+        const auto recoveryRejectionReason =
+                [&](const MatchCandidate &candidate) {
+            if (!candidate.valid || !m_hasLastAcceptedCenter
+                    || candidate.targetBox.width <= 0.0f
+                    || candidate.targetBox.height <= 0.0f) {
+                return 0;
+            }
+
+            const cv::Point2f candidateCenter(
+                        candidate.targetBox.x
+                        + candidate.targetBox.width * 0.5f,
+                        candidate.targetBox.y
+                        + candidate.targetBox.height * 0.5f);
+            const cv::Point2f displacement =
+                    candidateCenter - m_lastAcceptedCenter;
+            const float displacementNorm = cv::norm(displacement);
+            const float motionSpeed = cv::norm(predictedVelocity);
+            if (displacementNorm < 2.0f
+                    || motionSpeed
+                       < static_cast<float>(
+                           m_config.recoveryDirectionMinSpeedPxPerSec)) {
+                if (displacementNorm
+                        > static_cast<float>(m_config.recoveryLargeJumpPx)
+                        && (!candidate.motionEvidenceAvailable
+                            || candidate.motionSupport
+                               < static_cast<float>(
+                                   m_config.recoveryLargeJumpMinMotionSupport))) {
+                    return 2;
+                }
+                return 0;
+            }
+
+            const float directionCosine =
+                    displacement.dot(predictedVelocity)
+                    / (displacementNorm * motionSpeed + kEpsilon);
+            if (directionCosine
+                    >= static_cast<float>(
+                        m_config.recoveryReverseCosineThreshold)) {
+                if (displacementNorm
+                        > static_cast<float>(m_config.recoveryLargeJumpPx)
+                        && (!candidate.motionEvidenceAvailable
+                            || candidate.motionSupport
+                               < static_cast<float>(
+                                   m_config.recoveryLargeJumpMinMotionSupport))) {
+                    return 2;
+                }
+                return 0;
+            }
+
+            const float baselineAppearance = normalBest.valid
+                    ? normalBest.appearance : m_lastAcceptedAppearance;
+            const float baselineMotion = normalBest.valid
+                    ? normalBest.motionSupport : m_lastAcceptedMotionSupport;
+            const float evidenceGain = static_cast<float>(
+                        m_config.recoveryEvidenceGainThreshold);
+            const bool evidenceImproved =
+                    candidate.appearance >= baselineAppearance + evidenceGain
+                    || candidate.motionSupport >= baselineMotion + evidenceGain;
+            if (!evidenceImproved) {
+                return 1;
+            }
+            if (displacementNorm
+                    > static_cast<float>(m_config.recoveryLargeJumpPx)
+                    && (!candidate.motionEvidenceAvailable
+                        || candidate.motionSupport
+                           < static_cast<float>(
+                               m_config.recoveryLargeJumpMinMotionSupport))) {
+                return 2;
+            }
+            return 0;
+        };
+
+        const int predictedRecoveryRejection =
+                recoveryRejectionReason(predictedRecovery);
+        if (predictedRecoveryRejection != 0) {
+            predictedRecovery = MatchCandidate();
+        }
 
         MatchCandidate lastCenterRecovery;
         cv::Rect lastCenterRecoveryRect;
@@ -449,9 +654,24 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                             m_lastAcceptedCenter,
                             static_cast<float>(recoveryRadius), true, true,
                             motionProbeRect);
+                const int lastRecoveryRejection =
+                        recoveryRejectionReason(lastCenterRecovery);
+                if (lastRecoveryRejection != 0) {
+                    if (lastRecoveryRejection == 1) {
+                        recoveryDirectionRejected = true;
+                    } else {
+                        recoveryJumpRejected = true;
+                    }
+                    lastCenterRecovery = MatchCandidate();
+                }
             }
         }
 
+        if (predictedRecoveryRejection == 1) {
+            recoveryDirectionRejected = true;
+        } else if (predictedRecoveryRejection == 2) {
+            recoveryJumpRejected = true;
+        }
         if (lastCenterRecovery.valid
                 && (!predictedRecovery.valid
                     || lastCenterRecovery.confidence
@@ -462,7 +682,59 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
             best = predictedRecovery;
             searchRect = predictedRecoveryRect;
         }
+
+        bool largeRecoveryCandidateEvaluated = false;
+        if (isAccepted(best) && m_hasLastAcceptedCenter) {
+            const cv::Point2f fullRecenterCenter(
+                        best.targetBox.x + best.targetBox.width * 0.5f,
+                        best.targetBox.y + best.targetBox.height * 0.5f);
+            const cv::Point2f recoveryDisplacement =
+                    fullRecenterCenter - m_lastAcceptedCenter;
+            const float recoveryDistance = cv::norm(recoveryDisplacement);
+            const float maxRecoveryStep = static_cast<float>(
+                        m_config.recoveryLargeJumpPx);
+            if (recoveryDistance > maxRecoveryStep) {
+                largeRecoveryCandidateEvaluated = true;
+                const cv::Point2f recoveryDirection =
+                        recoveryDisplacement
+                        / std::max(recoveryDistance, kEpsilon);
+                const bool directionConsistent =
+                        m_pendingRecoveryFrames > 0
+                        && recoveryDirection.dot(m_pendingRecoveryDirection)
+                           >= static_cast<float>(
+                               m_config.recoveryDirectionConsistencyCosine);
+
+                if (directionConsistent) {
+                    ++m_pendingRecoveryFrames;
+                } else {
+                    m_pendingRecoveryDirection = recoveryDirection;
+                    m_pendingRecoveryFrames = 1;
+                }
+
+                if (m_pendingRecoveryFrames < 2) {
+                    // 第一帧只确认方向，不允许采用完整远距候选位置。
+                    best = MatchCandidate();
+                    searchRect = predictedRecoveryRect;
+                    recoveryJumpRejected = true;
+                } else {
+                    // 连续两帧方向一致后才逐步追赶，单帧位移仍不超过硬上限。
+                    const cv::Point2f steppedCenter =
+                            m_lastAcceptedCenter
+                            + recoveryDirection * maxRecoveryStep;
+                    best.targetBox = targetBoxAt(
+                                steppedCenter,
+                                cv::Size2f(best.targetBox.width,
+                                           best.targetBox.height));
+                    recoveryStepLimited = true;
+                }
+            }
+        }
+        if (!largeRecoveryCandidateEvaluated) {
+            m_pendingRecoveryFrames = 0;
+        }
         usedRecoverySearch = true;
+    } else {
+        m_pendingRecoveryFrames = 0;
     }
 
     if (isAccepted(best) || motionOnlyAccepted) {
@@ -488,8 +760,12 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                     static_cast<float>(m_config.maxUpdateDisplacementRatio
                                        * std::max(m_targetSize.width,
                                                   m_targetSize.height)));
-        const bool rapidCameraJump = usedRecoverySearch
-                || updateDisplacement > maxUpdateDisplacement;
+        // 使用恢复搜索本身不代表发生了镜头快速跳变。只有位移超过正常
+        // 更新范围时才确认快速跳变，并重置 Kalman 位置和速度。
+        const bool confirmedRapidCameraJump =
+                !recoveryStepLimited
+                && updateDisplacement > maxUpdateDisplacement;
+        const bool rapidCameraJump = confirmedRapidCameraJump;
 
         // 初始几帧没有可靠速度先验，只靠 Kalman 会在匀速目标启动时
         // 产生明显滞后。用相邻匹配中心估计速度，并短时增加测量权重；
@@ -553,6 +829,8 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         }
         m_lastAcceptedCenter = measurementCenter;
         m_hasLastAcceptedCenter = true;
+        m_lastAcceptedAppearance = best.appearance;
+        m_lastAcceptedMotionSupport = best.motionSupport;
 
         const float positionBlend = rapidCameraJump || motionRecentered
                 ? 1.0f
@@ -572,8 +850,14 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         result.motionSupport = best.motionSupport;
         result.appearance = best.appearance;
         result.anchorScore = best.anchorConfirmation;
+        result.peakUniqueness = clamp01(
+                    1.0f - best.peakToSecondPeakRatio);
         result.motionAssisted = usedMotionAssist;
         result.motionJumpRejected = motionJumpRejected;
+        result.normalMatchJumpRejected = normalMatchJumpRejected;
+        result.recoveryDirectionRejected = recoveryDirectionRejected;
+        result.recoveryJumpRejected = recoveryJumpRejected;
+        result.recoveryStepLimited = recoveryStepLimited;
         result.currentScore = templateSimilarity(
                     m_currentTemplate, best.patchRect.size().width
                     ? gray(best.patchRect) : m_currentTemplate);
@@ -612,7 +896,14 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
             result.motionSupport = best.valid
                     ? best.motionSupport : kMotionNeutral;
             result.appearance = best.valid ? best.appearance : 0.0f;
+            result.peakUniqueness = clamp01(
+                        1.0f - best.peakToSecondPeakRatio);
             result.motionJumpRejected = motionJumpRejected;
+            result.normalMatchJumpRejected = normalMatchJumpRejected;
+            result.recoveryDirectionRejected = recoveryDirectionRejected;
+            result.recoveryJumpRejected = recoveryJumpRejected;
+            result.recoveryStepLimited = recoveryStepLimited;
+            m_pendingRecoveryFrames = 0;
             result.processTimeUs = static_cast<qint64>(timer.getTimeMicro());
             m_previousGray = gray.clone();
             m_previousSearchRect = searchRect;
@@ -630,7 +921,13 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         result.motionSupport = best.valid
                 ? best.motionSupport : kMotionNeutral;
         result.appearance = best.valid ? best.appearance : 0.0f;
+        result.peakUniqueness = clamp01(
+                    1.0f - best.peakToSecondPeakRatio);
         result.motionJumpRejected = motionJumpRejected;
+        result.normalMatchJumpRejected = normalMatchJumpRejected;
+        result.recoveryDirectionRejected = recoveryDirectionRejected;
+        result.recoveryJumpRejected = recoveryJumpRejected;
+        result.recoveryStepLimited = recoveryStepLimited;
         m_consecutiveStableFrames = 0;
         m_nearStationaryFrames = 0;
     }
@@ -794,6 +1091,13 @@ cv::Rect TargetTracker::dynamicSearchRect(
     return cv::Rect(left, top, width, height);
 }
 
+int TargetTracker::nearStationaryProbeSize() const
+{
+    const int targetExtent = cvRound(
+                std::max(m_targetSize.width, m_targetSize.height));
+    return std::max(16, targetExtent * 2);
+}
+
 TargetTracker::MatchCandidate TargetTracker::matchAtScale(
         const cv::Mat &gray,
         const cv::Rect &searchRect,
@@ -831,6 +1135,7 @@ TargetTracker::MatchCandidate TargetTracker::matchAtScale(
     cv::Mat searchImage = gray(safeSearch);
     cv::Point coarseLocation(0, 0);
     bool usedCoarse = false;
+    float coarsePeakRatio = 0.0f;
 
     // 对较大 ROI 先做半分辨率峰值搜索，再回到原分辨率细搜索。
     if (safeSearch.width >= 64 && safeSearch.height >= 64
@@ -851,6 +1156,12 @@ TargetTracker::MatchCandidate TargetTracker::matchAtScale(
             cv::minMaxLoc(coarseResult, &coarseMin, nullptr,
                           &coarseMinLocation, nullptr);
             if (std::isfinite(coarseMin)) {
+                coarseMin = std::max(0.0, std::min(1.0, coarseMin));
+                const double coarseSecondMin = minimumOutsideSquare(
+                            coarseResult, coarseMinLocation,
+                            m_config.peakSuppressionRadiusPx);
+                coarsePeakRatio = peakToSecondPeakRatio(
+                            coarseMin, coarseSecondMin);
                 coarseLocation = cv::Point(cvRound(coarseMinLocation.x * 2.0),
                                            cvRound(coarseMinLocation.y * 2.0));
                 usedCoarse = true;
@@ -863,7 +1174,7 @@ TargetTracker::MatchCandidate TargetTracker::matchAtScale(
     int searchRight = safeSearch.x + safeSearch.width;
     int searchBottom = safeSearch.y + safeSearch.height;
     if (usedCoarse) {
-        const int margin = m_config.coarseRadiusPx;
+        const int margin = m_config.fineSearchRadiusPx;
         searchLeft = safeSearch.x + coarseLocation.x - margin;
         searchTop = safeSearch.y + coarseLocation.y - margin;
         searchRight = safeSearch.x + coarseLocation.x
@@ -901,6 +1212,13 @@ TargetTracker::MatchCandidate TargetTracker::matchAtScale(
     }
 
     minimum = std::max(0.0, std::min(1.0, minimum));
+    const double secondMinimum = minimumOutsideSquare(
+                result, minimumLocation,
+                m_config.peakSuppressionRadiusPx);
+    const float finePeakRatio = peakToSecondPeakRatio(
+                minimum, secondMinimum);
+    candidate.peakToSecondPeakRatio = std::max(
+                finePeakRatio, usedCoarse ? coarsePeakRatio : 0.0f);
     candidate.valid = true;
     candidate.patchRect = cv::Rect(fineSearch.x + minimumLocation.x,
                                    fineSearch.y + minimumLocation.y,
@@ -1044,7 +1362,7 @@ TargetTracker::MotionEvidence TargetTracker::motionEvidenceNear(
     const int probeSize = std::max(
                 16, probeSizeOverride > 0
                     ? probeSizeOverride
-                    : m_config.nearStationaryProbeSizePx);
+                    : nearStationaryProbeSize());
     const int referenceRadius = probeSize / 2;
     cv::Rect assistRect(
                 cvRound(referenceCenter.x) - referenceRadius,
@@ -1120,6 +1438,9 @@ TargetTracker::MatchCandidate TargetTracker::chooseBestCandidate(
     MatchCandidate bestSingle;
     for (const MatchCandidate &candidate : candidates) {
         if (candidate.valid
+                && candidate.peakToSecondPeakRatio
+                   <= static_cast<float>(
+                       m_config.maxPeakToSecondPeakRatio)
                 && (!bestSingle.valid
                     || candidate.appearance > bestSingle.appearance)) {
             bestSingle = candidate;
@@ -1160,15 +1481,19 @@ TargetTracker::MatchCandidate TargetTracker::chooseBestCandidate(
                                 + candidate.targetBox.height * 0.5f),
                     cv::Size2f(candidate.targetBox.width,
                                candidate.targetBox.height));
+        candidate.motionEvidenceAvailable = m_hasMotionMask;
         candidate.usedRecovery = usedRecovery;
 
         const double appearanceEvidence =
                 0.80 * candidate.appearance
                 + 0.20 * candidate.anchorConfirmation;
         const double cost =
-                0.60 * (1.0 - appearanceEvidence)
-                + 0.30 * (1.0 - candidate.predictionScore)
-                + 0.10 * (1.0 - candidate.motionSupport);
+                m_config.appearanceScoreWeight
+                    * (1.0 - appearanceEvidence)
+                + m_config.predictionScoreWeight
+                    * (1.0 - candidate.predictionScore)
+                + m_config.motionScoreWeight
+                    * (1.0 - candidate.motionSupport);
         candidate.confidence = clamp01(static_cast<float>(1.0 - cost));
 
         if (!best.valid

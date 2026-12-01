@@ -40,6 +40,7 @@
 #include "onnxyolov5detector.h"
 #include "pixelkalmantracker.h"
 #include "targettracker.h"
+#include "trackingboxdisplayfilter.h"
 
 class VlcVideoItem;  // 前向声明
 
@@ -83,6 +84,12 @@ public:
     void setTemplateTrackConfig(const TrackConfig &config)
     {
         m_templateTracker.setConfig(config);
+    }
+    void setTemplateDisplayFilterConfig(
+            const TrackingBoxDisplayConfig &config)
+    {
+        m_templateDisplayFilter.setConfig(config);
+        m_templateDisplayFilter.reset();
     }
     void setBoxColor(int b, int g, int r) {
         m_boxColor = cv::Scalar(b, g, r);
@@ -191,6 +198,7 @@ private:
 
     // ── 手动框选局部模板跟踪 ──
     TargetTracker m_templateTracker;
+    TrackingBoxDisplayFilter m_templateDisplayFilter;
     bool m_templateTrackingActive = false;
     bool m_templateTrackRequestPending = false;
     bool m_templatePassthroughAfterLost = false;
