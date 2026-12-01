@@ -135,12 +135,18 @@ void testMovingTarget()
                 "moving target confidence passes acceptance threshold");
     }
 
+    float previousCoastX = 0.0f;
     for (int miss = 0; miss < config.maxCoastFrames; ++miss) {
         cv::Mat frame = syntheticFrame(target, 100 + miss, false);
         timestampNs += 33333333;
         const TrackResult result = tracker.process(frame, timestampNs);
         require(result.status == TrackStatus::Coasting,
                 "missing target uses inertial coasting before lost");
+        if (miss > 0) {
+            require(result.center.x > previousCoastX + 0.5f,
+                    "coasting prediction advances across consecutive misses");
+        }
+        previousCoastX = result.center.x;
     }
 
     cv::Mat missing = syntheticFrame(target, 200, false);
@@ -148,6 +154,59 @@ void testMovingTarget()
     const TrackResult lost = tracker.process(missing, timestampNs);
     require(lost.status == TrackStatus::Lost,
             "coasting limit transitions to lost");
+}
+
+void testFastTargetStartupRecovery()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.motionAssistIntervalFrames = 0;
+    tracker.setConfig(config);
+
+    const cv::Rect initialTarget(30, 100, 20, 20);
+    const cv::Mat background = syntheticFrame(initialTarget, 321, false);
+    cv::Mat first = background.clone();
+    drawSyntheticTarget(first, initialTarget);
+    require(tracker.initialize(first, cv::Rect2f(initialTarget), 0),
+            "fast-startup target initialization");
+
+    qint64 timestampNs = 0;
+    bool recovered = false;
+    for (int frameIndex = 1; frameIndex <= 8; ++frameIndex) {
+        cv::Rect target(30 + frameIndex * 30, 100, 20, 20);
+        cv::Mat frame = background.clone();
+        drawSyntheticTarget(frame, target);
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+
+        if (frameIndex == 1) {
+            require(result.status == TrackStatus::Coasting,
+                    "first fast candidate requires confirmation");
+            continue;
+        }
+
+        if (result.status != TrackStatus::Tracking) {
+            std::cerr << "fast-startup frame " << frameIndex
+                      << " status=" << TargetTracker::statusName(result.status)
+                      << " target=(" << target.x + target.width * 0.5f
+                      << "," << target.y + target.height * 0.5f << ")"
+                      << " result=(" << result.center.x << ","
+                      << result.center.y << ")"
+                      << " confidence=" << result.confidence
+                      << " appearance=" << result.appearance
+                      << " anchor=" << result.anchorScore
+                      << " normalJumpReject="
+                      << result.normalMatchJumpRejected
+                      << " recoveryJumpReject="
+                      << result.recoveryJumpRejected << '\n';
+        }
+        require(result.status == TrackStatus::Tracking,
+                "fast target recovers after two consistent candidates");
+        require(centerError(result, target) <= 6.0f,
+                "fast recovered box stays aligned with the moving target");
+        recovered = true;
+    }
+    require(recovered, "fast target produces a recovered tracking result");
 }
 
 void testStationaryTarget()
@@ -200,11 +259,8 @@ void testFastCameraJumpRecovery()
     require(tracker.initialize(first, cv::Rect2f(initialTarget), 0),
             "fast-camera target initialization");
 
-    cv::Point2f previousCenter(
-                initialTarget.x + initialTarget.width * 0.5f,
-                initialTarget.y + initialTarget.height * 0.5f);
     bool sawDeferredRecovery = false;
-    bool sawStepLimitedRecovery = false;
+    bool sawConfirmedRecovery = false;
     for (int jumpIndex = 0; jumpIndex < 4; ++jumpIndex) {
         const int targetCenterX = 151 + jumpIndex * 30;
         const cv::Rect jumpedTarget(
@@ -223,21 +279,20 @@ void testFastCameraJumpRecovery()
             require(result.status == TrackStatus::Coasting,
                     "first large recovery candidate is deferred");
         }
-        if (result.recoveryStepLimited) {
-            sawStepLimitedRecovery = true;
-            const float step = cv::norm(result.center - previousCenter);
-            require(step <= config.recoveryLargeJumpPx + 1.0f,
-                    "confirmed recovery chase respects the hard step limit");
+        if (jumpIndex > 0) {
+            const float expectedCenterX = targetCenterX;
+            if (std::fabs(result.center.x - expectedCenterX) <= 6.0f) {
+                sawConfirmedRecovery = true;
+            }
         }
         require(!result.templateUpdated,
                 "recovery chase does not overwrite the current template");
-        previousCenter = result.center;
     }
 
     require(sawDeferredRecovery,
             "large recovery requires direction confirmation");
-    require(sawStepLimitedRecovery,
-            "confirmed recovery moves in bounded steps");
+    require(sawConfirmedRecovery,
+            "confirmed fast motion catches the full candidate position");
 }
 
 void testRecoveryRejectsWeakReverseCandidate()
@@ -600,6 +655,26 @@ void testTrackingBoxDisplayFilter()
             "large size change keeps a drawable box");
     require(std::fabs(display.box.width - 20.0f) <= 1.0e-6f,
             "large size change holds the previous box");
+
+    filter.reset();
+    source = trackedBox(100.0f, 100.0f);
+    source.confidence = 0.9f;
+    require(filter.update(source, &display),
+            "fast display test starts from a committed box");
+
+    source = trackedBox(112.0f, 100.0f);
+    source.confidence = 0.6f;
+    require(filter.update(source, &display),
+            "single fast display step remains drawable");
+    require(std::fabs(display.center.x - 100.0f) <= 1.0e-6f,
+            "single fast display step is not committed");
+
+    source = trackedBox(124.0f, 100.0f);
+    source.confidence = 0.6f;
+    require(filter.update(source, &display),
+            "second consistent fast step is drawable");
+    require(std::fabs(display.center.x - 124.0f) <= 1.0e-6f,
+            "consistent fast motion commits without waiting for hold timeout");
 }
 
 void testAmbiguousPeakRejected()
@@ -688,6 +763,7 @@ void testInvalidInitialization()
 int main()
 {
     testMovingTarget();
+    testFastTargetStartupRecovery();
     testStationaryTarget();
     testFastCameraJumpRecovery();
     testRecoveryRejectsWeakReverseCandidate();

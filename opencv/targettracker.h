@@ -212,6 +212,8 @@ private:
     float m_lastAcceptedAppearance = 0.0f;
     float m_lastAcceptedMotionSupport = 0.5f;
     cv::Point2f m_pendingRecoveryDirection;
+    cv::Point2f m_pendingRecoveryCenter;
+    qint64 m_pendingRecoveryTimestampNs = 0;
     int m_pendingRecoveryFrames = 0;
 
     qint64 m_lastTimestampNs = 0;

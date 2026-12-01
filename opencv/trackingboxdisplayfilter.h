@@ -10,6 +10,7 @@ struct TrackingBoxDisplayConfig
 {
     float updateThresholdPx = 5.0f;
     int maxHoldFrames = 12;
+    float minFastMotionConfidence = 0.55f;
 };
 
 /**
@@ -31,8 +32,13 @@ public:
     {
         m_config.updateThresholdPx =
                 std::isfinite(config.updateThresholdPx)
-                ? std::max(0.0f, config.updateThresholdPx) : 3.0f;
+                ? std::max(0.0f, config.updateThresholdPx) : 5.0f;
         m_config.maxHoldFrames = std::max(1, config.maxHoldFrames);
+        m_config.minFastMotionConfidence =
+                std::isfinite(config.minFastMotionConfidence)
+                ? std::max(0.0f, std::min(
+                      1.0f, config.minFastMotionConfidence))
+                : 0.55f;
     }
 
     const TrackingBoxDisplayConfig &config() const { return m_config; }
@@ -44,6 +50,8 @@ public:
         m_holding = false;
         m_heldFrames = 0;
         m_candidateStableFrames = 0;
+        m_candidateMotionFrames = 0;
+        m_hasCandidateMotion = false;
         m_hasCandidatePosition = false;
     }
 
@@ -77,6 +85,18 @@ public:
             m_holding = true;
             m_heldFrames = 1;
             m_candidateStableFrames = 1;
+            const cv::Point2f committedCenter =
+                    boxCenter(m_committed.box);
+            const cv::Point2f currentCenter = boxCenter(source.box);
+            m_lastCandidateMotion = currentCenter - committedCenter;
+            m_hasCandidateMotion =
+                    cv::norm(m_lastCandidateMotion)
+                    >= std::max(1.0f, m_config.updateThresholdPx)
+                    && source.status == TrackStatus::Tracking
+                    && std::isfinite(source.confidence)
+                    && source.confidence
+                       >= m_config.minFastMotionConfidence;
+            m_candidateMotionFrames = m_hasCandidateMotion ? 1 : 0;
             m_lastCandidateBox = source.box;
             m_hasCandidatePosition = true;
         } else {
@@ -88,8 +108,59 @@ public:
             } else {
                 m_candidateStableFrames = 1;
             }
+
+            // 持续同方向快速运动时，要求“两帧位置都接近”会把显示框永久
+            // 冻住。这里识别连续运动轨迹：位置虽然每帧变化很大，但运动
+            // 方向和步长稳定时允许快速提交。单帧大跳变仍会被挡在保持状态。
+            if (m_hasCandidatePosition) {
+                const cv::Point2f previousCenter =
+                        boxCenter(m_lastCandidateBox);
+                const cv::Point2f currentCenter = boxCenter(source.box);
+                const cv::Point2f candidateMotion =
+                        currentCenter - previousCenter;
+                const float candidateMotionPx = cv::norm(candidateMotion);
+                const float minimumMotionPx =
+                        std::max(1.0f, m_config.updateThresholdPx);
+                const bool moving =
+                        candidateMotionPx >= minimumMotionPx
+                        && source.status == TrackStatus::Tracking
+                        && std::isfinite(source.confidence)
+                        && source.confidence
+                           >= m_config.minFastMotionConfidence;
+                if (moving && m_hasCandidateMotion) {
+                    const float previousMotionPx =
+                            cv::norm(m_lastCandidateMotion);
+                    const float denominator =
+                            candidateMotionPx * previousMotionPx
+                            + 1.0e-6f;
+                    const float directionCosine =
+                            candidateMotion.dot(m_lastCandidateMotion)
+                            / denominator;
+                    const float speedRatio =
+                            candidateMotionPx
+                            / std::max(previousMotionPx, 1.0e-6f);
+                    if (directionCosine >= 0.90f
+                            && speedRatio >= 0.50f
+                            && speedRatio <= 2.0f) {
+                        ++m_candidateMotionFrames;
+                    } else {
+                        m_candidateMotionFrames = 1;
+                    }
+                } else if (moving) {
+                    m_candidateMotionFrames = 1;
+                } else {
+                    m_candidateMotionFrames = 0;
+                }
+                m_lastCandidateMotion = candidateMotion;
+                m_hasCandidateMotion = moving;
+            }
             m_lastCandidateBox = source.box;
             m_hasCandidatePosition = true;
+        }
+
+        if (m_candidateMotionFrames >= 2) {
+            commit(source);
+            return true;
         }
 
         const float sourceConfidence =
@@ -113,14 +184,16 @@ public:
     }
 
 private:
+    static cv::Point2f boxCenter(const cv::Rect2f &box)
+    {
+        return cv::Point2f(box.x + box.width * 0.5f,
+                           box.y + box.height * 0.5f);
+    }
+
     static float boxChange(const cv::Rect2f &lhs, const cv::Rect2f &rhs)
     {
-        const cv::Point2f lhsCenter(
-                    lhs.x + lhs.width * 0.5f,
-                    lhs.y + lhs.height * 0.5f);
-        const cv::Point2f rhsCenter(
-                    rhs.x + rhs.width * 0.5f,
-                    rhs.y + rhs.height * 0.5f);
+        const cv::Point2f lhsCenter = boxCenter(lhs);
+        const cv::Point2f rhsCenter = boxCenter(rhs);
         const float centerDistance = cv::norm(lhsCenter - rhsCenter);
         const float widthChange = std::fabs(lhs.width - rhs.width);
         const float heightChange = std::fabs(lhs.height - rhs.height);
@@ -135,6 +208,8 @@ private:
         m_holding = false;
         m_heldFrames = 0;
         m_candidateStableFrames = 0;
+        m_candidateMotionFrames = 0;
+        m_hasCandidateMotion = false;
         m_hasCandidatePosition = false;
     }
 
@@ -144,8 +219,11 @@ private:
     bool m_holding = false;
     int m_heldFrames = 0;
     int m_candidateStableFrames = 0;
+    int m_candidateMotionFrames = 0;
+    bool m_hasCandidateMotion = false;
     bool m_hasCandidatePosition = false;
     cv::Rect2f m_lastCandidateBox;
+    cv::Point2f m_lastCandidateMotion;
 };
 
 #endif // TRACKINGBOXDISPLAYFILTER_H

@@ -207,6 +207,8 @@ void TargetTracker::reset()
     m_lastAcceptedAppearance = 0.0f;
     m_lastAcceptedMotionSupport = 0.5f;
     m_pendingRecoveryDirection = cv::Point2f();
+    m_pendingRecoveryCenter = cv::Point2f();
+    m_pendingRecoveryTimestampNs = 0;
     m_pendingRecoveryFrames = 0;
     m_lastTimestampNs = 0;
     m_lastDt = kDefaultDtSec;
@@ -400,9 +402,17 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                     + candidate.targetBox.width * 0.5f,
                     candidate.targetBox.y
                     + candidate.targetBox.height * 0.5f);
-        return cv::norm(candidateCenter - m_lastAcceptedCenter)
-                > static_cast<float>(
-                    m_config.recoveryLargeJumpPx);
+        const float displacement =
+                cv::norm(candidateCenter - m_lastAcceptedCenter);
+        if (displacement
+                <= static_cast<float>(m_config.recoveryLargeJumpPx)) {
+            return false;
+        }
+
+        // 与 Kalman 的一步预测一致的大位移属于正常的快速匀速目标，
+        // 不是相机跳变。只有既超过绝对门限、又偏离预测的候选才转入
+        // 保守恢复流程。
+        return candidate.predictionScore < 0.30f;
     };
     if (isAccepted(best) && exceedsNormalMatchGate(best)) {
         // 普通搜索不是大位移豁免通道。超过绝对步长限制后清空候选，
@@ -549,6 +559,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
     bool recoveryDirectionRejected = false;
     bool recoveryJumpRejected = false;
     bool recoveryStepLimited = false;
+    bool recoveryMotionConfirmed = false;
     if (!isAccepted(best) && !motionOnlyAccepted) {
         const MatchCandidate normalBest = best;
         const int recoveryRadius = clampInt(
@@ -562,6 +573,22 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                     gray, predictedRecoveryRect, predictedCenter,
                     static_cast<float>(recoveryRadius), true, true,
                     motionProbeRect);
+
+        const auto largeJumpHasEvidence =
+                [this](const MatchCandidate &candidate) {
+            const bool motionEvidence =
+                    candidate.motionEvidenceAvailable
+                    && candidate.motionSupport
+                       >= static_cast<float>(
+                           m_config.recoveryLargeJumpMinMotionSupport);
+            // 高速小目标的前后帧差包围盒可能明显大于目标本身，运动掩膜
+            // 容易失效。此时允许强外观候选进入连续帧确认，只有第一帧
+            // 仍不会直接采用。
+            const bool appearanceEvidence =
+                    candidate.appearance >= 0.55f
+                    && candidate.anchorConfirmation >= 0.45f;
+            return motionEvidence || appearanceEvidence;
+        };
 
         const auto recoveryRejectionReason =
                 [&](const MatchCandidate &candidate) {
@@ -586,10 +613,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                            m_config.recoveryDirectionMinSpeedPxPerSec)) {
                 if (displacementNorm
                         > static_cast<float>(m_config.recoveryLargeJumpPx)
-                        && (!candidate.motionEvidenceAvailable
-                            || candidate.motionSupport
-                               < static_cast<float>(
-                                   m_config.recoveryLargeJumpMinMotionSupport))) {
+                        && !largeJumpHasEvidence(candidate)) {
                     return 2;
                 }
                 return 0;
@@ -603,10 +627,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                         m_config.recoveryReverseCosineThreshold)) {
                 if (displacementNorm
                         > static_cast<float>(m_config.recoveryLargeJumpPx)
-                        && (!candidate.motionEvidenceAvailable
-                            || candidate.motionSupport
-                               < static_cast<float>(
-                                   m_config.recoveryLargeJumpMinMotionSupport))) {
+                        && !largeJumpHasEvidence(candidate)) {
                     return 2;
                 }
                 return 0;
@@ -626,10 +647,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
             }
             if (displacementNorm
                     > static_cast<float>(m_config.recoveryLargeJumpPx)
-                    && (!candidate.motionEvidenceAvailable
-                        || candidate.motionSupport
-                           < static_cast<float>(
-                               m_config.recoveryLargeJumpMinMotionSupport))) {
+                    && !largeJumpHasEvidence(candidate)) {
                 return 2;
             }
             return 0;
@@ -698,17 +716,37 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                 const cv::Point2f recoveryDirection =
                         recoveryDisplacement
                         / std::max(recoveryDistance, kEpsilon);
-                const bool directionConsistent =
-                        m_pendingRecoveryFrames > 0
-                        && recoveryDirection.dot(m_pendingRecoveryDirection)
-                           >= static_cast<float>(
-                               m_config.recoveryDirectionConsistencyCosine);
+                const float directionCosineThreshold =
+                        static_cast<float>(
+                            m_config.recoveryDirectionConsistencyCosine);
+                bool directionConsistent = false;
+                if (m_pendingRecoveryFrames > 0) {
+                    const cv::Point2f observedMotion =
+                            fullRecenterCenter - m_pendingRecoveryCenter;
+                    const float observedStep = cv::norm(observedMotion);
+                    const qint64 pendingDtNs =
+                            timestampNs - m_pendingRecoveryTimestampNs;
+                    directionConsistent =
+                            pendingDtNs > 0
+                            && pendingDtNs <= 250000000LL
+                            && observedStep >= 2.0f
+                            && observedMotion.dot(
+                                m_pendingRecoveryDirection)
+                               / (observedStep + kEpsilon)
+                               >= directionCosineThreshold;
+                }
 
-                if (directionConsistent) {
+                if (directionConsistent
+                        && recoveryDirection.dot(
+                            m_pendingRecoveryDirection)
+                           >= directionCosineThreshold) {
                     ++m_pendingRecoveryFrames;
+                    recoveryMotionConfirmed = true;
                 } else {
                     m_pendingRecoveryDirection = recoveryDirection;
                     m_pendingRecoveryFrames = 1;
+                    m_pendingRecoveryCenter = fullRecenterCenter;
+                    m_pendingRecoveryTimestampNs = timestampNs;
                 }
 
                 if (m_pendingRecoveryFrames < 2) {
@@ -717,15 +755,10 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                     searchRect = predictedRecoveryRect;
                     recoveryJumpRejected = true;
                 } else {
-                    // 连续两帧方向一致后才逐步追赶，单帧位移仍不超过硬上限。
-                    const cv::Point2f steppedCenter =
-                            m_lastAcceptedCenter
-                            + recoveryDirection * maxRecoveryStep;
-                    best.targetBox = targetBoxAt(
-                                steppedCenter,
-                                cv::Size2f(best.targetBox.width,
-                                           best.targetBox.height));
-                    recoveryStepLimited = true;
+                    // 连续两帧确认候选自身沿同方向继续移动后，采用完整
+                    // 位置。固定按 24 px 分步追赶会永久落后于每帧位移
+                    // 更大的目标；单帧孤立跳变仍在第一帧被拒绝。
+                    m_pendingRecoveryFrames = 0;
                 }
             }
         }
@@ -760,10 +793,21 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                     static_cast<float>(m_config.maxUpdateDisplacementRatio
                                        * std::max(m_targetSize.width,
                                                   m_targetSize.height)));
+        const float predictionResidual =
+                cv::norm(measurementCenter - predictedCenter);
+        const float predictionTolerance = std::max(
+                    12.0f,
+                    0.50f * std::max(m_targetSize.width,
+                                     m_targetSize.height));
+        const bool measurementMatchesPrediction =
+                predictionResidual <= predictionTolerance;
         // 使用恢复搜索本身不代表发生了镜头快速跳变。只有位移超过正常
-        // 更新范围时才确认快速跳变，并重置 Kalman 位置和速度。
+        // 更新范围、并且同时偏离 Kalman 预测时才确认快速跳变，并重置
+        // Kalman 位置和速度。正常快速目标会与预测同步前进，不能清零速度。
         const bool confirmedRapidCameraJump =
                 !recoveryStepLimited
+                && !recoveryMotionConfirmed
+                && !measurementMatchesPrediction
                 && updateDisplacement > maxUpdateDisplacement;
         const bool rapidCameraJump = confirmedRapidCameraJump;
 
@@ -883,6 +927,12 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         }
     } else {
         ++m_coastFrames;
+        // cv::KalmanFilter::predict() 只写 statePre，没有测量修正时
+        // statePost 不会自动前进。显式把本次预测提升为下一次惯性迭代的
+        // 起点，否则所有 Coasting 帧都会得到同一个“一步预测”位置。
+        const cv::Mat carriedState = predicted.clone();
+        carriedState.copyTo(m_kalman.statePost);
+        m_kalman.errorCovPost = m_kalman.errorCovPre.clone();
         if (m_coastFrames > m_config.maxCoastFrames) {
             m_status = TrackStatus::Lost;
             // 回到初始基准，避免本段错误更新污染下一次显式框选。
