@@ -206,10 +206,10 @@ void testMotionAssistParametersAndRecentering()
 {
     TargetTracker tracker;
     TrackConfig config = tracker.config();
-    require(config.motionAssistIntervalFrames == 3,
-            "motion assist defaults to every 3 frames");
-    require(std::fabs(config.motionAssistWeight - 0.70) < 1.0e-9,
-            "motion assist default weight is 0.70");
+    require(config.motionAssistIntervalFrames == 6,
+            "motion assist defaults to every 6 frames");
+    require(std::fabs(config.motionAssistWeight - 0.30) < 1.0e-9,
+            "motion assist default weight is 0.30");
 
     cv::Rect selectedArea(50, 40, 64, 48);
     cv::Rect car(60, 58, 8, 8);
@@ -234,9 +234,14 @@ void testMotionAssistParametersAndRecentering()
     }
 
     require(sawAssist, "motion assist executes on its configured interval");
-    const float carCenterX = car.x + car.width * 0.5f;
-    require(std::fabs(latestCenterX - carCenterX) <= 8.0f,
-            "motion assist keeps lock center near the moving target");
+    const float initialCenterX =
+            selectedArea.x + selectedArea.width * 0.5f;
+    const float targetDisplacementX =
+            2.0f * 9.0f;
+    require(std::fabs(latestCenterX
+                      - (initialCenterX + targetDisplacementX)) <= 10.0f,
+            "motion-assisted search follows target displacement without "
+            "rewriting the box center to the motion center");
 }
 
 void testNearStationaryProbeReacquiresAndRecenters()
@@ -246,6 +251,7 @@ void testNearStationaryProbeReacquiresAndRecenters()
     config.motionAssistIntervalFrames = 0;
     config.nearStationaryTriggerFrames = 2;
     config.nearStationaryProbeSizePx = 96;
+    config.nearStationaryMaxRecenterPx = 12;
     tracker.setConfig(config);
 
     const cv::Rect selectedArea(85, 75, 64, 48);
@@ -288,6 +294,104 @@ void testNearStationaryProbeReacquiresAndRecenters()
             "near-stationary motion probe reacquires a similar-color target");
 }
 
+void testNearStationaryLargeJumpWaitsForConfirmation()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.motionAssistIntervalFrames = 0;
+    config.nearStationaryTriggerFrames = 2;
+    config.nearStationaryProbeSizePx = 96;
+    config.nearStationaryMaxDisplacementPx = 1.5;
+    config.nearStationaryMaxVelocityPxPerSec = 30.0;
+    config.nearStationaryMaxRecenterPx = 2;
+    tracker.setConfig(config);
+
+    const cv::Rect selectedArea(85, 75, 64, 48);
+    cv::Rect target(96, 94, 10, 10);
+    const cv::Mat background = similarStaticBackground();
+    cv::Mat first = background.clone();
+    drawSimilarTarget(first, target);
+    require(tracker.initialize(first, cv::Rect2f(selectedArea), 0),
+            "large-jump rejection initialization");
+
+    qint64 timestampNs = 0;
+    bool sawRejectedMotion = false;
+    for (int frameIndex = 1; frameIndex <= 3; ++frameIndex) {
+        target.x = 96 + frameIndex * 4;
+        cv::Mat frame = background.clone();
+        drawSimilarTarget(frame, target);
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+        require(result.status == TrackStatus::Tracking,
+                "large motion jump keeps normal tracking active");
+        sawRejectedMotion = sawRejectedMotion
+                || result.motionJumpRejected;
+        if (result.motionJumpRejected) {
+            require(!result.motionAssisted,
+                    "unconfirmed motion jump does not recenter the box");
+        }
+    }
+    require(sawRejectedMotion,
+            "unconfirmed large motion jump is rejected");
+}
+
+void testNearStationarySustainedMotionResumesTracking()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.motionAssistIntervalFrames = 0;
+    config.nearStationaryTriggerFrames = 2;
+    config.nearStationaryProbeSizePx = 96;
+    config.nearStationaryMaxDisplacementPx = 1.5;
+    config.nearStationaryMaxVelocityPxPerSec = 30.0;
+    config.nearStationaryMaxRecenterPx = 4;
+    config.nearStationaryLargeJumpConfirmFrames = 2;
+    config.nearStationaryMotionHoldFrames = 6;
+    tracker.setConfig(config);
+
+    const cv::Rect selectedArea(85, 75, 64, 48);
+    cv::Rect target(96, 94, 10, 10);
+    const cv::Mat background = similarStaticBackground();
+    cv::Mat first = background.clone();
+    drawSimilarTarget(first, target);
+    require(tracker.initialize(first, cv::Rect2f(selectedArea), 0),
+            "sustained-motion initialization");
+
+    bool sawRejectedMotion = false;
+    bool sawMotionReacquisition = false;
+    int motionAssistCount = 0;
+    cv::Point2f previousCenter(
+                selectedArea.x + selectedArea.width * 0.5f,
+                selectedArea.y + selectedArea.height * 0.5f);
+    qint64 timestampNs = 0;
+    for (int frameIndex = 1; frameIndex <= 20; ++frameIndex) {
+        target.x = 96 + frameIndex * 4;
+        cv::Mat frame = background.clone();
+        drawSimilarTarget(frame, target);
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+        require(result.status == TrackStatus::Tracking,
+                "sustained same-color motion remains tracked");
+        sawRejectedMotion = sawRejectedMotion
+                || result.motionJumpRejected;
+        sawMotionReacquisition = sawMotionReacquisition
+                || result.motionAssisted;
+        if (result.motionAssisted) {
+            ++motionAssistCount;
+            require(cv::norm(result.center - previousCenter)
+                    <= config.nearStationaryMaxRecenterPx + 1.0f,
+                    "confirmed motion assist respects the recenter limit");
+        }
+        previousCenter = result.center;
+    }
+    require(sawRejectedMotion,
+            "single large motion jump is still rate limited");
+    require(sawMotionReacquisition,
+            "confirmed large motion resumes same-color tracking");
+    require(motionAssistCount >= 2,
+            "sustained motion keeps the motion probe active after recentering");
+}
+
 void testInvalidInitialization()
 {
     TargetTracker tracker;
@@ -307,6 +411,8 @@ int main()
     testFastCameraJumpRecovery();
     testMotionAssistParametersAndRecentering();
     testNearStationaryProbeReacquiresAndRecenters();
+    testNearStationaryLargeJumpWaitsForConfirmation();
+    testNearStationarySustainedMotionResumesTracking();
     testInvalidInitialization();
     std::cout << "template_tracker_selftest: PASS\n";
     return 0;

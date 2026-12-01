@@ -17,10 +17,10 @@
 
 - 常速度 Kalman 使用实际单调时间间隔预测目标中心。
 - 搜索窗跟随预测中心移动，半径取基础边距和两倍帧间位移中的较大约束，并限制在 6 至 40 像素。
-- 默认每 3 帧在锁定框附近执行一次局部运动辅助：先对帧差做 3×3 高斯模糊，再提取小面积变化区域的包围中心。
-- 运动中心与模板匹配中心按 `motionAssistWeight = 0.70` 融合；运动辅助帧及其后数帧冻结模板更新。
-- 跟踪中心连续 2 帧位移不超过 1.5 像素、速度不超过 30 像素/秒时视为近静止。此后每帧在锁定中心周围 `nearStationaryProbeSizePx = 96` 的 96×96 区域内检查局部帧差。
-- 近静止邻域找到尺寸合理的小面积运动区域后，不再等待模板峰值移动：直接把跟踪框中心重设到该运动区域中心，并将 Kalman 位置对齐、速度清零，避免相似背景把框持续锁在错误位置。
+- 默认每 6 帧在锁定框附近执行一次局部运动辅助：先对帧差做 3×3 高斯模糊，再提取小面积变化区域的包围中心。
+- 运动中心与上次确认中心按 `motionAssistWeight = 0.30` 生成辅助搜索中心；运动只参与搜索窗和候选评分，不再直接改写模板匹配得到的框位置。运动辅助帧及其后数帧冻结模板更新。
+- 跟踪中心连续 6 帧位移不超过 0.8 像素、速度不超过 10 像素/秒时视为近静止。此后每帧在锁定中心周围 `nearStationaryProbeSizePx = 96` 的 96×96 区域内检查局部帧差。
+- 近静止邻域找到尺寸合理的小面积运动区域后，跳变不超过 `nearStationaryMaxRecenterPx = 12` 时直接重设中心并将 Kalman 位置对齐、速度清零。单帧跳变超限时先拒绝；超限运动连续 `nearStationaryLargeJumpConfirmFrames = 2` 帧出现后，确认目标持续运动，但每帧最多向运动中心移动 12 像素，避免冻结在同色背景处。成功重定位后在 `nearStationaryMotionHoldFrames = 6` 帧内保持运动探针激活，以便持续跟随。
 - 邻域运动像素过少、超过局部区域面积 45%，或运动包围尺寸大于目标尺寸 2.4 倍时不触发重定中心，以抑制镜头抖动、光照突变和背景大面积变化。
 - 常规搜索未通过置信度验收时，额外使用 96 像素恢复窗，并同时尝试 Kalman 预测中心和上次确认中心。恢复帧不会更新模板。
 - `TM_SQDIFF_NORMED` 先做半分辨率粗搜索，再在峰值附近做全分辨率细搜索。
@@ -39,6 +39,6 @@
 - `vlcvideo/VlcVideoItem.*`：CCD 视频框选和带旋转/裁剪的坐标映射。
 - `opencv/template_tracker_selftest.cpp`：运动、停顿、惯性和丢失状态测试。
 
-默认参数位于 `TrackConfig`。如果目标在框内的典型最大偏移不是 48 像素，可调整 `nearStationaryProbeSizePx`；N 越大，允许搜索的邻域越宽，但帧差处理开销也越高。连续静止判定阈值可通过 `nearStationaryTriggerFrames`、`nearStationaryMaxDisplacementPx` 和 `nearStationaryMaxVelocityPxPerSec` 调整。
+默认参数位于 `TrackConfig`。如果目标在框内的典型最大偏移不是 48 像素，可调整 `nearStationaryProbeSizePx`；N 越大，允许搜索的邻域越宽，但帧差处理开销也越高。连续静止判定阈值可通过 `nearStationaryTriggerFrames`、`nearStationaryMaxDisplacementPx` 和 `nearStationaryMaxVelocityPxPerSec` 调整。运动重捕获的最大单帧步长通过 `nearStationaryMaxRecenterPx` 调整；超限确认帧数和重捕获后的持续探针帧数分别通过 `nearStationaryLargeJumpConfirmFrames`、`nearStationaryMotionHoldFrames` 调整。
 
 真实视频上应先校准接受阈值、更新阈值、搜索最大半径和 N×N 邻域尺寸，再在飞腾 D2000 上测量单帧 p50/p95；桌面平台结果不能替代目标机性能数据。

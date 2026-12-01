@@ -36,6 +36,9 @@ struct TrackConfig
     int nearStationaryTriggerFrames = 6;
     double nearStationaryMaxDisplacementPx = 0.8;
     double nearStationaryMaxVelocityPxPerSec = 10.0;
+    int nearStationaryMaxRecenterPx = 12;
+    int nearStationaryLargeJumpConfirmFrames = 2;
+    int nearStationaryMotionHoldFrames = 6;
     bool enableGmmInitCheck = false;
 };
 
@@ -63,6 +66,7 @@ struct TrackResult
     qint64 processTimeUs = 0;
     bool templateUpdated = false;
     bool motionAssisted = false;
+    bool motionJumpRejected = false;
 };
 
 Q_DECLARE_METATYPE(TrackResult)
@@ -76,7 +80,8 @@ Q_DECLARE_METATYPE(TrackResult)
  *   3. 对基准模板和当前模板执行粗到细 SSD 匹配；
  *   4. 低置信度时追加 0.9/1.1 尺度候选；
  *   5. 融合外观、预测位置和局部帧差软评分；
- *   6. 跟踪中心近静止时在 N×N 邻域查找运动区域并直接重定中心；
+ *   6. 跟踪中心近静止时在 N×N 邻域查找运动区域；单帧超限跳变先拒绝，
+ *      连续确认后按最大步长分段重定中心；
  *   7. 高置信度时修正 Kalman 并按门控更新当前模板。
  *
  * initialize() 和 process() 都在调用方的工作线程中执行，本类不创建线程。
@@ -191,6 +196,8 @@ private:
     int m_coastFrames = 0;
     int m_consecutiveStableFrames = 0;
     int m_nearStationaryFrames = 0;
+    int m_nearStationaryLargeJumpFrames = 0;
+    int m_nearStationaryMotionHoldFrames = 0;
     qint64 m_frameCounter = 0;
     int m_templateUpdateFreezeFrames = 0;
 };
