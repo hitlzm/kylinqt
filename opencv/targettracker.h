@@ -30,12 +30,12 @@ struct TrackConfig
     int maxCoastFrames = 10;
     int lostFrames = 15;
     bool enableMotionGate = true;
-    int motionAssistIntervalFrames = 3;
-    double motionAssistWeight = 0.70;
+    int motionAssistIntervalFrames = 6;
+    double motionAssistWeight = 0.3;
     int nearStationaryProbeSizePx = 96;
-    int nearStationaryTriggerFrames = 2;
-    double nearStationaryMaxDisplacementPx = 1.5;
-    double nearStationaryMaxVelocityPxPerSec = 30.0;
+    int nearStationaryTriggerFrames = 6;
+    double nearStationaryMaxDisplacementPx = 0.8;
+    double nearStationaryMaxVelocityPxPerSec = 10.0;
     bool enableGmmInitCheck = false;
 };
 
