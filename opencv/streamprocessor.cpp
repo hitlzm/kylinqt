@@ -1,4 +1,4 @@
-// streamprocessor.cpp — 从 VlcVideoItem 取帧 → ONNX 检测 → 回传显示
+// streamprocessor.cpp — 从 VlcVideoItem 取帧 → 模板匹配 → 回传显示
 //
 // ══════════════════════════════════════════════════════════════════════════════
 //  数据流
@@ -18,15 +18,15 @@
 // │ 步骤③ 基础图像处理【可选】             （工作线程）                       │
 // │   applyImageProcessing(frame)                                            │
 // │                                                                          │
-// │ 步骤④ ONNX YOLOv3-tiny 推理            （工作线程）                       │
-// │   m_detector.detect(frame, detections)                                    │
+// │ 步骤④ 旋转裁剪后的灰度模板匹配           （工作线程）                       │
+// │   m_templateTracker.process(frame, ...)                                  │
 // │                                                                          │
-// │ 步骤⑤ 绘制检测框                       （工作线程）                       │
-// │   drawDetections(frame, detections)                                       │
+// │ 步骤⑤ 绘制模板跟踪框                   （工作线程）                       │
+// │   drawTemplateTrack(frame, result)                                        │
 // │                                                                          │
 // │ 步骤⑥ 回传 + 广播                      （工作线程 → 主线程）              │
 // │   cv::Mat → QImage(RGB) 转换                                             │
-// │   m_videoSource->submitProcessedFrame(img)  — 回传 VlcVideoItem 显示      │
+// │   m_videoSource->submitProcessedFrame(img, true) — 回传已摆正帧显示       │
 // │   emit frameReady(img)                     — 同时对外广播                 │
 // └──────────────────────────────────────────────────────────────────────────┘
 //
@@ -35,10 +35,14 @@
 #include "streamprocessor.h"
 #include "cvconvert.h"
 #include "vlcvideo/VlcVideoItem.h"
+#include "vlcvideo/videodisplaygeometry.h"
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QThread>
 #include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <cmath>
 
 // ══════════════════════════════════════════════════════════════════════════════
 // 构造 / 析构
@@ -142,6 +146,79 @@ void StreamProcessor::applyImageProcessing(cv::Mat &frame) {
     }
 }
 
+// Convert the decoded top-down source frame to the same rotated-and-cropped
+// image that QML VlcVideoItem displays. Template tracking then works in this
+// display coordinate system.
+cv::Mat StreamProcessor::makeDisplayOrientedFrame(
+        const cv::Mat &sourceFrame,
+        double rotationDegrees) const
+{
+    if (sourceFrame.empty())
+        return cv::Mat();
+
+    const VideoDisplayGeometry::Geometry geometry =
+            VideoDisplayGeometry::calculate(
+                sourceFrame.cols, sourceFrame.rows, rotationDegrees);
+    if (geometry.isEmpty())
+        return sourceFrame;
+
+    if (std::abs(rotationDegrees) < 1e-9)
+        return sourceFrame;
+
+    const int outputWidth = std::max(1, cvRound(geometry.cropWidth));
+    const int outputHeight = std::max(1, cvRound(geometry.cropHeight));
+
+    // M maps destination pixels back to source pixels. The source frame is
+    // top-down, while GL display geometry uses bottom-up texture Y.
+    const double c = geometry.rotationCos;
+    const double s = geometry.rotationSin;
+    cv::Mat map(2, 3, CV_64F);
+    map.at<double>(0, 0) = c;
+    map.at<double>(0, 1) = s;
+    map.at<double>(0, 2) = geometry.centerX
+            + 0.5 * c - 0.5 * c * geometry.cropWidth
+            - 0.5 * s * geometry.cropHeight + 0.5 * s;
+    map.at<double>(1, 0) = -s;
+    map.at<double>(1, 1) = c;
+    map.at<double>(1, 2) = sourceFrame.rows - geometry.centerY
+            - 0.5 * s + 0.5 * s * geometry.cropWidth
+            - 0.5 * c * geometry.cropHeight + 0.5 * c;
+
+    cv::Mat displayFrame;
+    cv::warpAffine(sourceFrame, displayFrame, map,
+                   cv::Size(outputWidth, outputHeight),
+                   cv::INTER_LINEAR | cv::WARP_INVERSE_MAP,
+                   cv::BORDER_CONSTANT, cv::Scalar::all(0));
+    return displayFrame;
+}
+
+cv::Point2f StreamProcessor::displayPointToSource(
+        const cv::Mat &sourceFrame,
+        double rotationDegrees,
+        const cv::Point2f &displayPoint) const
+{
+    const VideoDisplayGeometry::Geometry geometry =
+            VideoDisplayGeometry::calculate(
+                sourceFrame.cols, sourceFrame.rows, rotationDegrees);
+    double sourceX = displayPoint.x;
+    double sourceY = displayPoint.y;
+    // 模板处理帧的 Y 轴从底部向上，而显示几何反变换使用 top-down Y。
+    const double displayTopDownY =
+            geometry.cropHeight - 1.0 - displayPoint.y;
+    if (!VideoDisplayGeometry::displayPointToSourceTopDown(
+                geometry, displayPoint.x, displayTopDownY,
+                &sourceX, &sourceY)) {
+        return displayPoint;
+    }
+
+    sourceX = qBound(0.0, sourceX,
+                     static_cast<double>(std::max(0, sourceFrame.cols - 1)));
+    sourceY = qBound(0.0, sourceY,
+                     static_cast<double>(std::max(0, sourceFrame.rows - 1)));
+    return cv::Point2f(static_cast<float>(sourceX),
+                       static_cast<float>(sourceY));
+}
+
 // ══════════════════════════════════════════════════════════════════════════════
 // 绘制检测框
 // ══════════════════════════════════════════════════════════════════════════════
@@ -206,12 +283,14 @@ void StreamProcessor::drawDetections(
 // ══════════════════════════════════════════════════════════════════════════════
 
 void StreamProcessor::start() {
-    // 模型加载可能耗时数百毫秒，必须在工作线程里执行。若在主线程加载，
-    // 登录成功后的主界面会停在尚未绘制首帧的状态。
+    // YOLO 检测已停用，CCD 外引导使用框选后的模板匹配结果。
+    // 原模型加载逻辑保留在此处，后续恢复 YOLO 时再打开。
+#if 0
     if (!m_modelLoadAttempted && !m_modelPath.isEmpty()) {
         m_modelLoadAttempted = true;
         loadYoloModel(m_modelPath, m_modelNamesPath);
     }
+#endif
 
     m_running = true;
 
@@ -235,6 +314,7 @@ void StreamProcessor::stop() {
     emit finished();
 }
 
+#if 0
 void StreamProcessor::setInferenceEnabled(bool enabled) {
     const bool wasEnabled = m_inferenceEnabled.exchange(enabled);
     if (wasEnabled == enabled)
@@ -256,6 +336,7 @@ void StreamProcessor::setInferenceEnabled(bool enabled) {
     qDebug() << "[StreamProcessor] inference"
              << (enabled ? "enabled" : "disabled");
 }
+#endif
 
 void StreamProcessor::startTemplateTracking(int centerX,
                                             int centerY,
@@ -369,14 +450,23 @@ void StreamProcessor::drawTemplateTrack(cv::Mat &frame,
                 color, 1, cv::LINE_AA);
 }
 
-void StreamProcessor::publishTemplateTrack(const TrackResult &result)
+void StreamProcessor::publishTemplateTrack(const TrackResult &result,
+                                           const VlcVideoItem *activeSource,
+                                           const cv::Mat &sourceFrame)
 {
     emit templateTracked(result);
 
     if (result.status == TrackStatus::Tracking
             || result.status == TrackStatus::Coasting) {
-        m_centerX = cvRound(result.center.x);
-        m_centerY = cvRound(result.center.y);
+        cv::Point2f sourceCenter = result.center;
+        if (activeSource) {
+            sourceCenter = displayPointToSource(
+                        sourceFrame,
+                        activeSource->displayRotationDegrees(),
+                        result.center);
+        }
+        m_centerX = cvRound(sourceCenter.x);
+        m_centerY = cvRound(sourceCenter.y);
     } else {
         m_centerX = -1;
         m_centerY = -1;
@@ -412,7 +502,9 @@ void StreamProcessor::processFrame() {
     VlcVideoItem *activeSource =
             templateFrameActive && m_templateVideoSource
             ? m_templateVideoSource : m_videoSource;
-    if ((!m_inferenceEnabled.load() && !templateFrameActive)
+    // YOLO 检测已停用。只有模板框选、正常跟踪或丢失后的实时透传
+    // 需要启动 CPU 处理；其他时间画面仍由 GPU 直接显示。
+    if (!templateFrameActive
             || (activeSource && !activeSource->cpuFrameConsumer())) {
         m_timer->start(targetInterval);
         return;
@@ -421,24 +513,35 @@ void StreamProcessor::processFrame() {
     QElapsedTimer frameTimer;
     frameTimer.start();
 
-    cv::Mat frame;
+    cv::Mat sourceFrame;
     if (activeSource) {
         QImage rawFrame = activeSource->grabFrame();
         if (!rawFrame.isNull()) {
             cv::Mat rgbaMat(rawFrame.height(), rawFrame.width(),
                             CV_8UC4, const_cast<uchar*>(rawFrame.bits()),
                             static_cast<size_t>(rawFrame.bytesPerLine()));
-            cv::cvtColor(rgbaMat, frame, cv::COLOR_RGBA2BGR);
-            cv::flip(frame, frame, 0);
+            cv::cvtColor(rgbaMat, sourceFrame, cv::COLOR_RGBA2BGR);
+            cv::flip(sourceFrame, sourceFrame, 0);
         }
     }
+    if (sourceFrame.empty()) {
+        m_timer->start(5);
+        return;
+    }
+
+    const double displayRotationDegrees = activeSource
+            ? activeSource->displayRotationDegrees() : 0.0;
+    cv::Mat frame = makeDisplayOrientedFrame(
+                sourceFrame, displayRotationDegrees);
     if (frame.empty()) {
         m_timer->start(5);
         return;
     }
 
     applyImageProcessing(frame);
+#if 0
     std::vector<OnnxDetection> detections;
+#endif
 
     if (templateProcessingActive) {
         cv::Mat gray;
@@ -517,7 +620,7 @@ void StreamProcessor::processFrame() {
                 }
             }
         }
-        publishTemplateTrack(result);
+        publishTemplateTrack(result, activeSource, sourceFrame);
 
         if (initializedThisFrame && result.status == TrackStatus::Tracking) {
             qDebug() << "[StreamProcessor] template tracking initialized at"
@@ -530,9 +633,12 @@ void StreamProcessor::processFrame() {
         cv::putText(frame, lostLabel, cv::Point(8, 22),
                     cv::FONT_HERSHEY_SIMPLEX, 0.50,
                     cv::Scalar(0, 0, 255), 1, cv::LINE_AA);
-    } else {
-        // 保留原有 YOLO 外引导检测路径；存在手动模板跟踪时，
-        // 模板路径优先运行，避免两种检测同时争用 D2000 计算资源。
+    }
+
+    // YOLO 检测及其像素卡尔曼外引导分支已停用。CCD 外引导只采用
+    // 上方模板匹配产生的中心，避免两条目标中心路径互相覆盖。
+#if 0
+    else {
         if (isModelLoaded()) {
             m_detector.detect(frame, detections);
         }
@@ -592,30 +698,41 @@ void StreamProcessor::processFrame() {
         }
 
         m_tracker.feed(rawCenterX, rawCenterY, trackerDt);
-        m_centerX = static_cast<int>(m_tracker.filteredX());
-        m_centerY = static_cast<int>(m_tracker.filteredY());
+        cv::Point2f filteredCenter(
+                    static_cast<float>(m_tracker.filteredX()),
+                    static_cast<float>(m_tracker.filteredY()));
+        if (activeSource && filteredCenter.x >= 0.0f
+                && filteredCenter.y >= 0.0f) {
+            filteredCenter = displayPointToSource(
+                        sourceFrame, displayRotationDegrees, filteredCenter);
+        }
+        m_centerX = static_cast<int>(cvRound(filteredCenter.x));
+        m_centerY = static_cast<int>(cvRound(filteredCenter.y));
         emit targetCenterChanged(m_centerX, m_centerY);
     }
+#endif
 
     if (m_displayWidth > 0 && m_displayHeight > 0) {
         cv::resize(frame, frame, cv::Size(m_displayWidth, m_displayHeight),
                    0, 0, cv::INTER_LINEAR);
     }
 
-    // 模板和 YOLO 都在 top-down 图像中计算，显示前恢复 VlcVideoItem
-    // 的 bottom-up 纹理坐标约定。
+    // 模板匹配在 top-down 图像中计算，显示前恢复 VlcVideoItem 的
+    // bottom-up 纹理坐标约定。
     cv::flip(frame, frame, 0);
     QImage img = cvMatToQImage(frame);
     if (!img.isNull()) {
         if (activeSource) {
-            activeSource->submitProcessedFrame(img);
+            activeSource->submitProcessedFrame(img, true);
         }
         emit frameReady(img);
     }
 
+#if 0
     if (!templateFrameActive) {
         emit detectionsReady(detections);
     }
+#endif
 
     if (!m_running) {
         return;

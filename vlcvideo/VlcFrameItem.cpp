@@ -48,17 +48,19 @@ public:
 
         m_sharedTexId = static_cast<GLuint>(texId);
 
-        // 源帧尺寸：改用 VlcVideoItem 的属性（离屏 FBO 尺寸），
-        // 不再依赖 grabFrame()——导引头模式关闭 CPU 回读后 grabFrame 返回空
-        int fullW = qRound(src->frameWidth());
-        int fullH = qRound(src->frameHeight());
+        // 共享纹理可能是原始帧，也可能是 StreamProcessor 已完成旋转裁剪的
+        // 处理帧。尺寸和剩余旋转必须与主播放器当前实际纹理保持一致。
+        const QSize textureSize = src->displayTextureSize();
+        int fullW = textureSize.width();
+        int fullH = textureSize.height();
         if (fullW <= 0 || fullH <= 0) return;
 
         // 主播放器的离屏纹理已经是视频原生画面。放大镜必须复用完全相同的
         // 旋转和裁剪参数，否则会出现主画面已摆正、放大镜仍然倾斜。
         const VideoDisplayGeometry::Geometry geometry =
                 VideoDisplayGeometry::calculate(
-                    fullW, fullH, src->displayRotationDegrees());
+                    fullW, fullH,
+                    src->displayTextureRotationDegrees());
         if (geometry.isEmpty())
             return;
 

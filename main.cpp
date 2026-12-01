@@ -544,7 +544,7 @@ int main(int argc, char *argv[])
 
     // ═══ 4) 登录校验通过后才启动硬件相关部分 ═══
     // 串口线程的 started 信号连着各 worker 的 dowork()（打开串口），视频线程会拉起
-    // 取流与 YOLO 推理，CCD 串口的 dowork() 也在这里才执行 —— 校验没通过就一行都不跑。
+    // 取流与模板匹配，CCD 串口的 dowork() 也在这里才执行 —— 校验没通过就一行都不跑。
     // QML 侧顺序固定：先实例化主界面（Loader 激活），再调用 beginStartup()。
     QObject::connect(&auth, &AuthManager::startupRequested, &app, [&]() {
         ccdPort->dowork();   // 在主线程创建 QSerialPort 与定时器
@@ -580,6 +580,9 @@ int main(int argc, char *argv[])
             qWarning() << "[main] QML root object missing; StreamProcessor will run without video source";
         }
 
+        // YOLO 检测已停用。CCD 外引导目标中心只由手动框选后的模板匹配提供。
+        // 原有模型加载代码保留在下面，后续需要恢复 YOLO 时再打开。
+#if 0
         // 加载 YOLO 模型：优先可执行文件目录下的 models/，其次可执行文件目录、工作目录
         const QString appDir = QCoreApplication::applicationDirPath();
         QDir parentDir(appDir);
@@ -602,7 +605,6 @@ int main(int argc, char *argv[])
         streamProc->setConfThreshold(0.4f);
         streamProc->setNmsThreshold(0.5f);
         streamProc->setInputSize(416, 416);
-        streamProc->setTargetFps(30);
         if (!modelPath.isEmpty()) {
             QString namesPath;
             QStringList namesCandidates;
@@ -623,20 +625,24 @@ int main(int argc, char *argv[])
             qWarning() << "[main] 未找到 YOLO 模型文件（已禁用检测，仅透传视频帧）:"
                        << modelCandidates.join(" / ");
         }
+#endif
+        streamProc->setTargetFps(30);
 
-        // 目标中心坐标 → CCD 串口（主线程）；识别/加载错误输出到日志
+        // 模板匹配目标中心 → CCD 串口（主线程）。
         QObject::connect(streamProc, &StreamProcessor::targetCenterChanged,
                          ccdPort,    &SerialPortCCD::recvTargetCenter,
                          Qt::QueuedConnection);
         QObject::connect(streamProc, &StreamProcessor::errorOccurred, [](const QString &msg) {
             qWarning() << "[StreamProcessor]" << msg;
         });
-        // 视觉推理门控：外引导模式 + CCD 外引导源 + 跟踪周期均选定才放行。
-        // 信号跨线程投递到 StreamProcessor，确保推理只在其工作线程中执行。
+        // YOLO 推理门控已停用。模板跟踪由框选和
+        // TargetTrackingController 独立启动，不再依赖 YOLO 推理请求。
+#if 0
         QObject::connect(&m_modeController, &ModeController::ccdInferenceRequestChanged,
                          streamProc, &StreamProcessor::setInferenceEnabled,
                          Qt::QueuedConnection);
         streamProc->setInferenceEnabled(m_modeController.ccdInferenceRequested());
+#endif
 
         // 线程启动 → 开始处理；finished → 退出线程并回收
         QObject::connect(streamThread, &QThread::started, streamProc, &StreamProcessor::start);

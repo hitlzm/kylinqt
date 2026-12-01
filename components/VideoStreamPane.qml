@@ -36,11 +36,6 @@ Rectangle {
     readonly property var videoPlayerItem: videoPlayer
     readonly property bool streamConnected: _connected && !_stopped
     readonly property bool streamPlaying: _isPlaying && streamConnected
-    readonly property bool ccdInferenceActive: isCcd && streamConnected
-                                               && modeController.currentMode === 0
-                                               && modeController.exguideSource === 5
-                                               && modeController.exguidePeriod > 0
-
     signal magnifierToggleRequested()
     // 只有导引头画面的点击才应转发偏差像素；CCD 由视觉处理链生成目标中心。
     signal deviationPixelRequested(int frameX, int frameY)
@@ -56,10 +51,10 @@ Rectangle {
     property real _lastVideoFrameAt: 0
     readonly property int _streamStallTimeoutMs: 3000
 
-    // CPU 回读服务 CCD 外引导推理或手动框选模板跟踪；
-    // 导引头仍直接使用 GPU 纹理显示。
+    // YOLO 检测已停用。只有手动框选模板跟踪需要 CPU 回读；
+    // 普通视频显示仍直接使用 GPU 纹理。
     property bool cpuFrameConsumer:
-        ccdInferenceActive || _templateTrackingStarted || templateSelectionArmed
+        _templateTrackingStarted || templateSelectionArmed
     onCpuFrameConsumerChanged: videoPlayer.setCpuFrameConsumer(cpuFrameConsumer)
     onTemplateSelectionArmedChanged:
         videoPlayer.targetSelectionMode = templateSelectionArmed
@@ -516,7 +511,15 @@ Rectangle {
             root._templateSelectionWidth = 0
             root._templateSelectionHeight = 0
             root._templateTrackingStarted = true
-            targetTracker.startTracking(videoPlayer, x, y, width, height)
+            // targetSelectionCompleted 给出的是左上角坐标，而控制器要求
+            // 目标中心坐标。这里必须补上半个框宽/框高，否则跟踪框会
+            // 系统性向左上偏移。
+            targetTracker.startTracking(
+                        videoPlayer,
+                        x + width / 2,
+                        y + height / 2,
+                        width,
+                        height)
         }
 
         onErrorReadingPixel: {

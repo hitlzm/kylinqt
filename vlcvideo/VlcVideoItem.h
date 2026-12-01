@@ -92,14 +92,21 @@ public:
     /// 获取最新解码帧的深拷贝（线程安全，供外部消费者如 StreamProcessor 调用）
     QImage grabFrame() const;
 
-    /// 提交处理后的帧用于渲染显示（线程安全，供 StreamProcessor 回传）
-    void submitProcessedFrame(const QImage &frame);
+    /// 提交处理后的帧用于渲染显示（线程安全，供 StreamProcessor 回传）。
+    /// displayOriented=true 表示处理帧已经完成旋转和裁剪，渲染器不得重复应用
+    /// CCD 显示旋转。
+    void submitProcessedFrame(const QImage &frame,
+                              bool displayOriented = false);
 
     /// 返回当前显示的 GL 纹理 ID（放大镜直接绑定，省 GPU→CPU→GPU 拷贝）
     unsigned int displayTextureId() const
     {
         return m_displayTexId.load(std::memory_order_relaxed);
     }
+    /// 当前共享纹理对应的尺寸和仍需应用的显示旋转。StreamProcessor 回传
+    /// 的处理帧已完成旋转裁剪时，这里返回 0 度，供放大镜避免二次旋转。
+    QSize displayTextureSize() const;
+    qreal displayTextureRotationDegrees() const;
 
     qreal frameWidth() const { return m_width; }
     qreal frameHeight() const { return m_height; }
@@ -255,6 +262,7 @@ private:
     // StreamProcessor 处理后回传的帧
     QImage m_processedFrame;
     bool   m_hasProcessedFrame = false;
+    bool   m_processedFrameDisplayOriented = false;
 
     std::atomic<unsigned int> m_displayTexId{0};
 

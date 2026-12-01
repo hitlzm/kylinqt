@@ -59,6 +59,34 @@ inline Geometry calculate(double sourceWidth,
     return result;
 }
 
+// Map a point in the displayed, already rotated-and-cropped top-down image
+// back to the source top-down image. The source QImage acquired by
+// glReadPixels is bottom-up; VideoDisplayGeometry works in that bottom-up
+// texture coordinate system, hence the final vertical conversion.
+inline bool displayPointToSourceTopDown(const Geometry &geometry,
+                                        double displayX,
+                                        double displayY,
+                                        double *sourceX,
+                                        double *sourceY)
+{
+    if (geometry.isEmpty() || !sourceX || !sourceY)
+        return false;
+
+    const double cropX =
+            displayX + 0.5 - geometry.cropWidth * 0.5;
+    const double cropY =
+            geometry.cropHeight * 0.5 - (displayY + 0.5);
+
+    *sourceX = geometry.centerX
+            + geometry.rotationCos * cropX
+            - geometry.rotationSin * cropY;
+    const double sourceBottomUpY = geometry.centerY
+            + geometry.rotationSin * cropX
+            + geometry.rotationCos * cropY;
+    *sourceY = geometry.sourceHeight - sourceBottomUpY;
+    return true;
+}
+
 inline const char *fragmentShader()
 {
     return

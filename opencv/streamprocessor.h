@@ -1,7 +1,7 @@
-// streamprocessor.h — 视频帧 ONNX YOLOv3-tiny 检测处理器
+// streamprocessor.h — CCD 视频帧模板匹配处理器
 //
 // 本身不拉流。从 VlcVideoItem 获取解码帧（grabFrame），
-// 经 OpenCV + ONNX 检测 + 绘制后，回传 VlcVideoItem 显示
+// 经 OpenCV 旋转裁剪 + 模板跟踪 + 绘制后，回传 VlcVideoItem 显示
 // （submitProcessedFrame），同时通过 frameReady 信号对外广播。
 //
 // 数据流：
@@ -9,20 +9,19 @@
 //        ↓
 //   StreamProcessor::processFrame()   — QTimer 驱动，工作线程
 //        ↓  QImage(RGBA) → cv::Mat(BGR)
-//        ↓  图像预处理 / ONNX 检测 / 绘制检测框
+//        ↓  图像预处理 / 模板匹配 / 绘制跟踪框
 //        ↓  cv::Mat → QImage(RGB)
 //        ↓
-//   VlcVideoItem::submitProcessedFrame()  — 回传显示
+//   VlcVideoItem::submitProcessedFrame(img, true) — 回传已旋转裁剪帧显示
 //   emit frameReady(img)                  — 同时对外广播
 //
 // 典型用法：
 // @code
 //   // VlcVideoItem 在 QML 中创建，负责拉流
-//   // StreamProcessor 在 C++ 中创建，负责检测
+//   // StreamProcessor 在 C++ 中创建，负责模板跟踪
 //   QThread *thread = new QThread;
 //   StreamProcessor *proc = new StreamProcessor;
 //   proc->setVideoSource(vlcItem);
-//   proc->setModelFiles("yolov3-tiny.onnx", "coco.names");
 //   proc->moveToThread(thread);
 //   QObject::connect(thread, &QThread::started, proc, &StreamProcessor::start);
 //   QObject::connect(proc, &StreamProcessor::frameReady, ...);
@@ -45,14 +44,14 @@
 class VlcVideoItem;  // 前向声明
 
 /**
- * @brief 视频帧处理工作线程（ONNX 检测 + 回传 VlcVideoItem 显示）
+ * @brief 视频帧处理工作线程（模板匹配 + 回传 VlcVideoItem 显示）
  *
  * 运行在独立 QThread 中。不持有任何拉流/解码资源，
  * 所有帧均来自外部 VlcVideoItem。OpenCV 仅用于：
  *  1. QImage(RGBA) → cv::Mat(BGR) 格式转换
  *  2. 可选的基础图像处理（去噪、增强等）
- *  3. YOLOv3-tiny ONNX 推理
- *  4. 绘制检测框和标签
+ *  3. 框选区灰度模板匹配和短时惯性跟踪
+ *  4. 绘制模板跟踪框
  *  5. cv::Mat → QImage(RGB) 转回
  */
 class StreamProcessor : public QObject
@@ -118,7 +117,9 @@ public slots:
     void start();
     void processFrame();
     void stop();
+#if 0
     void setInferenceEnabled(bool enabled);
+#endif
     void startTemplateTracking(int centerX,
                                int centerY,
                                int boxWidth,
@@ -148,18 +149,26 @@ public slots:
 
 signals:
     void frameReady(const QImage &frame);
+    // YOLO detectionsReady 已停用；保留声明仅用于后续恢复检测链路。
     void detectionsReady(const std::vector<OnnxDetection> &detections);
-    void targetCenterChanged(int centerX, int centerY);  // 卡尔曼滤波后的目标中心坐标
+    void targetCenterChanged(int centerX, int centerY);  // 模板跟踪目标中心
     void templateTracked(const TrackResult &result);
     void errorOccurred(const QString &msg);
     void finished();
 
 private:
     void applyImageProcessing(cv::Mat &frame);
+    cv::Mat makeDisplayOrientedFrame(const cv::Mat &sourceFrame,
+                                     double rotationDegrees) const;
+    cv::Point2f displayPointToSource(const cv::Mat &sourceFrame,
+                                     double rotationDegrees,
+                                     const cv::Point2f &displayPoint) const;
     void drawDetections(cv::Mat &frame,
                         const std::vector<OnnxDetection> &detections);
     void drawTemplateTrack(cv::Mat &frame, const TrackResult &result);
-    void publishTemplateTrack(const TrackResult &result);
+    void publishTemplateTrack(const TrackResult &result,
+                              const VlcVideoItem *activeSource,
+                              const cv::Mat &sourceFrame);
 
     OnnxYoloV5Detector m_detector;
     VlcVideoItem *m_videoSource = nullptr;   // 外部 VlcVideoItem（拉流+显示）
@@ -169,7 +178,9 @@ private:
 
     QTimer *m_timer = nullptr;
     std::atomic<bool> m_running{false};
+#if 0
     std::atomic<bool> m_inferenceEnabled{false};
+#endif
 
     int m_targetFps = 30;
 

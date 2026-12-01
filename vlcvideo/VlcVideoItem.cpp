@@ -234,12 +234,17 @@ public:
             } else {
                 // 若有 StreamProcessor 处理后的帧则优先显示，否则显示原始解码帧
                 const QImage &rawFrame = m_item->m_frameBuf[m_item->m_readyIdx];
-                const QImage &src = m_item->m_hasProcessedFrame
-                                    && !m_item->m_processedFrame.isNull()
+                const bool usingProcessedFrame =
+                        m_item->m_hasProcessedFrame
+                        && !m_item->m_processedFrame.isNull();
+                const QImage &src = usingProcessedFrame
                                     ? m_item->m_processedFrame
                                     : rawFrame;
                 m_frameCopy = src.copy();
                 m_videoSize = m_frameCopy.size();
+                m_frameDisplayOriented =
+                        usingProcessedFrame
+                        && m_item->m_processedFrameDisplayOriented;
                 m_textureDirty = true;
                 m_item->m_frameUpdated = false;
                 // static int syncCount = 0;
@@ -255,12 +260,13 @@ public:
                 m_videoSize = off;
         }
 
-        // CCD 显示旋转只改变最终纹理采样和显示宽高比，不改变 CPU 帧缓冲、
-        // 检测坐标或 m_videoDw/Dh。视频分辨率切换时这里会自动重新计算。
+        // 原始帧由 GPU 完成 CCD 显示旋转；StreamProcessor 回传的帧则已经
+        // 在 CPU 侧完成旋转和裁剪，不能再旋转一次。
         m_displayGeometry = VideoDisplayGeometry::calculate(
                     m_videoSize.width(),
                     m_videoSize.height(),
-                    m_item->displayRotationDegrees());
+                    m_frameDisplayOriented
+                    ? 0.0 : m_item->displayRotationDegrees());
         if (!m_displayGeometry.isEmpty()) {
             m_displaySize = QSizeF(m_displayGeometry.cropWidth,
                                    m_displayGeometry.cropHeight);
@@ -697,6 +703,7 @@ private:
     QSizeF  m_displaySize;
     QSizeF  m_lastQuadDisplaySize;
     VideoDisplayGeometry::Geometry m_displayGeometry;
+    bool    m_frameDisplayOriented = false;
     bool    m_textureDirty = false;
     bool    m_renderedNewFrame = false;   // 本轮 render() 是否真的画出了新的一帧
 
@@ -1043,12 +1050,14 @@ QImage VlcVideoItem::grabFrame() const
     return m_frameBuf[m_readyIdx].copy();
 }
 
-void VlcVideoItem::submitProcessedFrame(const QImage &frame)
+void VlcVideoItem::submitProcessedFrame(const QImage &frame,
+                                        bool displayOriented)
 {
     {
         QMutexLocker lock(&m_frameMutex);
         m_processedFrame = frame;
         m_hasProcessedFrame = true;
+        m_processedFrameDisplayOriented = displayOriented;
         m_frameUpdated = true;
     }
     QMetaObject::invokeMethod(const_cast<VlcVideoItem *>(this),
@@ -1073,6 +1082,22 @@ QSize VlcVideoItem::videoNativeSize() const
 quint64 VlcVideoItem::renderedFrameSerial() const
 {
     return m_renderedFrameSerial.load(std::memory_order_relaxed);
+}
+
+QSize VlcVideoItem::displayTextureSize() const
+{
+    QMutexLocker lock(&m_frameMutex);
+    if (m_hasProcessedFrame && !m_processedFrame.isNull())
+        return m_processedFrame.size();
+    return QSize(static_cast<int>(m_width), static_cast<int>(m_height));
+}
+
+qreal VlcVideoItem::displayTextureRotationDegrees() const
+{
+    QMutexLocker lock(&m_frameMutex);
+    if (m_hasProcessedFrame && m_processedFrameDisplayOriented)
+        return 0.0;
+    return m_displayRotationDegrees;
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -1281,6 +1306,7 @@ void VlcVideoItem::stop()
         QMutexLocker lock(&m_frameMutex);
         m_processedFrame = QImage();
         m_hasProcessedFrame = false;
+        m_processedFrameDisplayOriented = false;
     }
 
     emit playingChanged();
@@ -1421,6 +1447,7 @@ void VlcVideoItem::releasePlayer()
         m_readyIdx = -1;
         m_frameUpdated = false;
         m_hasProcessedFrame = false;
+        m_processedFrameDisplayOriented = false;
         m_processedFrame = QImage();
         // 帧尺寸清零：下一次收到真实视频帧时必定触发 frameSizeChanged，
         // 供 QML 以“收到视频帧”作为连接成功的判定依据
@@ -1758,24 +1785,17 @@ bool VlcVideoItem::mapItemPointToFrame(qreal itemX,
         return false;
     }
 
-    const qreal cropPixelX =
-            ((itemX - offsetX) / displayWidth - 0.5) * geometry.cropWidth;
-    const qreal cropPixelY =
-            ((itemY - offsetY) / displayHeight - 0.5) * geometry.cropHeight;
-
-    // 与 VideoDisplayGeometry::fragmentShader() 使用同一逆变换。
-    const qreal sourcePixelX = geometry.centerX
-            + geometry.rotationCos * cropPixelX
-            - geometry.rotationSin * cropPixelY;
-    const qreal sourceBottomUpY = geometry.centerY
-            + geometry.rotationSin * cropPixelX
-            + geometry.rotationCos * cropPixelY;
-
-    // glReadPixels 第 0 行是画面底部；StreamProcessor 会先翻转为
-    // top-down 处理坐标，因此框选结果也转换到同一坐标系。
-    const qreal sourceTopDownY = sourceHeight - 1.0 - sourceBottomUpY;
-    *frameX = qBound(0, qRound(sourcePixelX), sourceWidth - 1);
-    *frameY = qBound(0, qRound(sourceTopDownY), sourceHeight - 1);
+    // 旋转矩阵本身按 GPU Shader 约定生成，但最终处理帧在提交纹理前还会
+    // 再翻一次 Y。因此模板处理帧内的 Y 是从画面底部向上计数；QML 控件
+    // 坐标则是从上到下，这里必须翻转 Y，否则框选位置会沿画面水平轴镜像。
+    const int cropWidth = std::max(1, qRound(geometry.cropWidth));
+    const int cropHeight = std::max(1, qRound(geometry.cropHeight));
+    const qreal displayPixelX =
+            (itemX - offsetX) / displayWidth * cropWidth;
+    const qreal displayPixelYFromBottom =
+            (offsetY + displayHeight - itemY) / displayHeight * cropHeight;
+    *frameX = qBound(0, qRound(displayPixelX), cropWidth - 1);
+    *frameY = qBound(0, qRound(displayPixelYFromBottom), cropHeight - 1);
     return true;
 }
 
