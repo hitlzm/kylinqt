@@ -220,14 +220,17 @@ public:
         // GUI 线程被阻塞，可以安全读 m_item 的属性（不含互斥锁）
         QMutexLocker lock(&m_item->m_frameMutex);
 
-        // 切换视频源时清空渲染器中上一视频流的残留帧
-        if (m_item->m_needClearDisplay) {
+        const bool cpuFrameAvailable =
+                m_item->m_cpuConsumerActive.load() && m_item->m_readyIdx >= 0;
+        // 切换视频源或结束跟踪时丢弃 CPU 帧，等待新帧期间使用实时纹理。
+        if (m_item->m_needClearDisplay || !cpuFrameAvailable) {
             m_frameCopy = QImage();
             m_textureDirty = false;
+            m_frameDisplayOriented = false;
             m_item->m_needClearDisplay = false;
         }
 
-        if (m_item->m_frameUpdated && m_item->m_readyIdx >= 0) {
+        if (cpuFrameAvailable && m_item->m_frameUpdated) {
             // 未点击播放前：消费帧但不显示（StreamProcessor 仍可通过 grabFrame 获取）
             if (!m_item->m_playClicked) {
                 m_item->m_frameUpdated = false;
@@ -253,8 +256,8 @@ public:
             }
         }
 
-        // 导引头模式（无 CPU 回读）：用离屏 FBO 尺寸兜底，保证 quad 有合法尺寸
-        if (!m_item->m_cpuConsumerActive.load()) {
+        // 直显使用离屏 FBO 的原始尺寸和显示旋转。
+        if (m_frameCopy.isNull()) {
             QSize off(int(m_item->m_width), int(m_item->m_height));
             if (!off.isEmpty() && off != m_videoSize)
                 m_videoSize = off;
@@ -298,15 +301,12 @@ public:
         //              << "vertices:" << m_vertices.size();
 
         // ── 2. 选择显示源纹理并绘制 ──
-        //    有 CPU 消费者（CCD）：上载 raw/processed 帧到 m_texture 显示
-        //    无 CPU 消费者（导引头）：直接采样离屏 FBO 纹理，纯 GPU、零回读
-        GLuint srcTex = 0;
-        if (m_item->m_cpuConsumerActive.load()) {
-            if (m_textureDirty && !m_frameCopy.isNull())
+        //    同步阶段未取得 CPU 帧时，继续显示最新的离屏纹理。
+        GLuint srcTex = m_offscreenTex;
+        if (!m_frameCopy.isNull()) {
+            if (m_textureDirty)
                 uploadTexture();
             srcTex = m_texture;
-        } else {
-            srcTex = m_offscreenTex;
         }
         m_item->m_displayTexId.store(srcTex, std::memory_order_relaxed);
 
@@ -941,19 +941,23 @@ bool VlcVideoItem::isSeekable() const { return m_seekable; }
 // ===== CPU 帧消费开关 =====
 void VlcVideoItem::setCpuFrameConsumer(bool on)
 {
-    if (m_cpuConsumerActive.load() != on) {
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (m_cpuConsumerActive.load() == on)
+            return;
+
         m_cpuConsumerActive.store(on);
         if (!on) {
-            // Guide-head mode: drop the stale CPU frame so StreamProcessor
-            // cannot keep consuming the previous CCD frame.
-            QMutexLocker lock(&m_frameMutex);
+            // 结束跟踪后，新一轮回读从空的原始帧与处理帧缓存开始。
             m_readyIdx = -1;
             m_frameUpdated = false;
+            m_processedFrame = QImage();
+            m_hasProcessedFrame = false;
+            m_processedFrameDisplayOriented = false;
         }
-        emit cpuFrameConsumerChanged();
-        // 强制触发重绘，让渲染线程尽快按新模式走
-        update();
     }
+    emit cpuFrameConsumerChanged();
+    update();
 }
 
 void VlcVideoItem::setCcdSource(bool on)
@@ -1055,6 +1059,9 @@ void VlcVideoItem::submitProcessedFrame(const QImage &frame,
 {
     {
         QMutexLocker lock(&m_frameMutex);
+        if (!m_cpuConsumerActive.load())
+            return;
+
         m_processedFrame = frame;
         m_hasProcessedFrame = true;
         m_processedFrameDisplayOriented = displayOriented;

@@ -502,8 +502,7 @@ void StreamProcessor::processFrame() {
     VlcVideoItem *activeSource =
             templateFrameActive && m_templateVideoSource
             ? m_templateVideoSource : m_videoSource;
-    // YOLO 检测已停用。只有模板框选、正常跟踪或丢失后的实时透传
-    // 需要启动 CPU 处理；其他时间画面仍由 GPU 直接显示。
+    // 完成框选后才启动 CPU 处理，跟踪丢失后继续实时透传。
     if (!templateFrameActive
             || (activeSource && !activeSource->cpuFrameConsumer())) {
         m_timer->start(targetInterval);

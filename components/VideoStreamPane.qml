@@ -51,10 +51,8 @@ Rectangle {
     property real _lastVideoFrameAt: 0
     readonly property int _streamStallTimeoutMs: 3000
 
-    // YOLO 检测已停用。只有手动框选模板跟踪需要 CPU 回读；
-    // 普通视频显示仍直接使用 GPU 纹理。
-    property bool cpuFrameConsumer:
-        _templateTrackingStarted || templateSelectionArmed
+    // 拖框只用显示坐标，继续直接显示实时 GPU 纹理。松手后才为模板跟踪回读。
+    readonly property bool cpuFrameConsumer: _templateTrackingStarted
     onCpuFrameConsumerChanged: videoPlayer.setCpuFrameConsumer(cpuFrameConsumer)
     onTemplateSelectionArmedChanged:
         videoPlayer.targetSelectionMode = templateSelectionArmed
