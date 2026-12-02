@@ -11,78 +11,83 @@
 // 《飞腾 D2000 单目标运动跟踪 Qt C++ 工程实现方案》的起始参数。
 struct TrackConfig
 {
-    int minTargetSizePx = 8;
-    int templateContextPx = 2;
-    int fineSearchRadiusPx = 10;
-    int minSearchMarginPx = 6;
-    int maxSearchMarginPx = 40;
-    int recoverySearchMarginPx = 96;
-    double maxPeakToSecondPeakRatio = 0.85;
-    int peakSuppressionRadiusPx = 3;
-    double ambiguousPeakMinMotionSupport = 0.30;
-    double recoveryReverseCosineThreshold = -0.5;
-    double recoveryEvidenceGainThreshold = 0.08;
-    double recoveryDirectionMinSpeedPxPerSec = 10.0;
-    double recoveryLargeJumpPx = 24.0;
-    double recoveryLargeJumpMinMotionSupport = 0.20;
-    double recoveryDirectionConsistencyCosine = 0.80;
-    double acceptConfidence = 0.55;
-    double updateConfidence = 0.78;
-    double minAppearance = 0.35;
-    double minAnchorConfirmation = 0.30;
-    double updateAnchorConfirmation = 0.50;
-    double appearanceScoreWeight = 0.40;
-    double predictionScoreWeight = 0.30;
-    double motionScoreWeight = 0.30;
-    double maxUpdateDisplacementRatio = 0.85;
-    double maxVelocityPxPerSec = 1500.0;
-    double templateAlpha = 0.10;
-    double multiScaleTriggerMargin = 0.10;
-    int templateUpdateStableFrames = 3;
-    int maxCoastFrames = 60;
-    int lostFrames = 15;
-    bool enableMotionGate = true;
-    int motionAssistIntervalFrames = 6;
-    double motionAssistWeight = 0.3;
-    int nearStationaryTriggerFrames = 6;
-    double nearStationaryMaxDisplacementPx = 0.8;
-    double nearStationaryMaxVelocityPxPerSec = 10.0;
-    int nearStationaryMaxRecenterPx = 12;
-    int nearStationaryLargeJumpConfirmFrames = 2;
-    int nearStationaryMotionHoldFrames = 12;
-    bool enableGmmInitCheck = false;
+    int minTargetSizePx = 8;          // 初始选框的宽和高各自所需的最小像素数。
+    int templateContextPx = 2;        // 提取模板时，在选框四边各保留的背景宽度（像素）。
+    int fineSearchRadiusPx = 10;      // 在粗匹配位置周围精细搜索的半径（像素）。
+    int minSearchMarginPx = 6;        // 常规搜索窗的最小外扩边距（像素）。
+    int maxSearchMarginPx = 40;       // 常规搜索窗的最大外扩边距（像素）。
+    int recoverySearchMarginPx = 96;  // 恢复搜索窗的最大外扩边距（像素）。
+
+    double maxPeakToSecondPeakRatio = 0.85;         // 区分相近匹配结果时使用的最优与次优匹配代价比上限。
+    int peakSuppressionRadiusPx = 3;                // 查找次优匹配时，在最优位置周围排除的半径（像素）。
+    double ambiguousPeakMinMotionSupport = 0.30;    // 多处匹配结果接近时所需的最低运动支持分。
+    double recoveryReverseCosineThreshold = -0.5;   // 恢复阶段判别反向位移的方向夹角余弦阈值。
+    double recoveryEvidenceGainThreshold = 0.08;    // 恢复候选的外观或运动支持分相对参考值的增量阈值。
+    double recoveryDirectionMinSpeedPxPerSec = 10.0;  // 方向判定采用的最低图像速度（像素/秒）。
+    double recoveryLargeJumpPx = 24.0;                // 恢复候选的大幅位置跳变阈值（像素）。
+    double recoveryLargeJumpMinMotionSupport = 0.20;  // 大幅跳变的恢复候选所需的最低运动支持分。
+    double recoveryDirectionConsistencyCosine = 0.80; // 连续恢复候选的位移方向一致性阈值，以夹角余弦表示。
+
+    double acceptConfidence = 0.55;          // 接受候选时使用的综合置信度阈值。
+    double updateConfidence = 0.78;          // 更新当前模板所需的最低综合置信度。
+    double minAppearance = 0.35;             // 接受候选时使用的最低外观分。
+    double minAnchorConfirmation = 0.30;     // 接受候选时使用的最低基准模板相似度。
+    double updateAnchorConfirmation = 0.50;  // 更新当前模板所需的最低基准模板相似度。
+    double appearanceScoreWeight = 0.40;     // 综合评分中外观相似度的权重。
+    double predictionScoreWeight = 0.30;     // 综合评分中候选位置与预测位置接近程度的权重。
+    double motionScoreWeight = 0.30;         // 综合评分中局部运动支持分的权重。
+    double maxUpdateDisplacementRatio = 0.85; // 模板更新时，用于按目标框长边折算允许位移的比例。
+    double maxVelocityPxPerSec = 1500.0;     // 图像平面速度大小的上限（像素/秒）。
+    double templateAlpha = 0.10;             // 更新当前模板时，新图像块所占的权重。
+    double multiScaleTriggerMargin = 0.10;   // 多尺度搜索判定相对于接受置信度阈值的分数余量。
+    int templateUpdateStableFrames = 3;      // 更新当前模板所需的连续稳定帧数。
+    int maxCoastFrames = 60;                 // 未接受观测时，允许连续输出预测位置的帧数。
+    int lostFrames = 15;                     // 预留的丢失帧数参数，当前丢失判定使用 maxCoastFrames。
+
+    bool enableMotionGate = true;                     // 是否使用局部帧差提供运动证据。
+    int motionAssistIntervalFrames = 6;               // 周期性运动辅助检查的间隔（帧），0 关闭周期检查。
+    double motionAssistWeight = 0.3;                  // 融合中心位置时，运动区域中心所占的权重。
+    int nearStationaryTriggerFrames = 6;              // 判为近静止所需的连续帧数。
+    double nearStationaryMaxDisplacementPx = 0.8;     // 近静止判定的单帧中心位移上限（像素）。
+    double nearStationaryMaxVelocityPxPerSec = 10.0;  // 近静止判定的速度上限（像素/秒）。
+    int nearStationaryMaxRecenterPx = 12;             // 近静止时，单帧重新定位中心的最大步长（像素）。
+    int nearStationaryLargeJumpConfirmFrames = 2;     // 近静止时，确认大幅位置跳变所需的连续帧数。
+    int nearStationaryMotionHoldFrames = 12;          // 重新定位后继续检查局部运动的帧数。
+    bool enableGmmInitCheck = false;                  // 预留的高斯混合模型初始化检查开关，当前实现未读取。
 };
 
 enum class TrackStatus
 {
-    Idle,
-    Initializing,
-    Tracking,
-    Coasting,
-    Lost
+    Idle,         // 尚未初始化或已重置。
+    Initializing, // 正在用选框建立初始跟踪状态。
+    Tracking,     // 初始化成功或本帧已有接受的观测。
+    Coasting,     // 本帧没有接受的观测，输出预测位置。
+    Lost          // 当前跟踪已结束，需要重新初始化。
 };
 
+// process() 对一帧图像的输出。位置均相对于传入的灰度图，原点在左上角，x 向右、y 向下。
 struct TrackResult
 {
-    TrackStatus status = TrackStatus::Idle;
-    cv::Rect2f box;
-    cv::Point2f center{-1.0f, -1.0f};
-    cv::Point2f velocity{0.0f, 0.0f};
-    float confidence = 0.0f;
-    float motionSupport = 0.0f;
-    float appearance = 0.0f;
-    float anchorScore = 0.0f;
-    float currentScore = 0.0f;
-    float peakUniqueness = 0.0f;
-    qint64 frameTimestampNs = 0;
-    qint64 processTimeUs = 0;
-    bool templateUpdated = false;
-    bool motionAssisted = false;
-    bool motionJumpRejected = false;
-    bool normalMatchJumpRejected = false;
-    bool recoveryDirectionRejected = false;
-    bool recoveryJumpRejected = false;
-    bool recoveryStepLimited = false;
+    TrackStatus status = TrackStatus::Idle; // 处理本帧后的状态。Coasting 和刚转为 Lost 的帧仍可带有预测位置。
+    cv::Rect2f box;                         // 输出目标框的左上角坐标、宽和高（像素）。
+    cv::Point2f center{-1.0f, -1.0f};       // 输出中心（像素），尚无位置时为 (-1, -1)。
+    cv::Point2f velocity{0.0f, 0.0f};       // 估计速度的 x、y 分量（像素/秒）。
+    float confidence = 0.0f;                // 本帧候选的综合置信度（0～1），候选未被接受时也可能有值。
+    float motionSupport = 0.0f;             // 候选位置的局部运动支持分，范围 0～1。
+    float appearance = 0.0f;                // 候选外观分，仅凭运动证据重新定位时可取运动置信度。
+    float anchorScore = 0.0f;               // 匹配图像块与初始化时保留的基准模板的相似度。
+    float currentScore = 0.0f;              // 与更新前的当前模板的相似度，计算时若无匹配图像块则用模板自身作比较。
+    float peakUniqueness = 0.0f;            // 匹配峰的唯一性，范围 0～1，越大表示最优匹配越突出。
+    qint64 frameTimestampNs = 0;            // 调用方传入的本帧时间戳（纳秒）。
+    qint64 processTimeUs = 0;               // 本次 process() 调用的耗时（微秒）。
+
+    bool templateUpdated = false;           // 本帧是否更新了当前模板。
+    bool motionAssisted = false;            // 本帧输出的位置是否采用了运动辅助。
+    bool motionJumpRejected = false;        // 本帧是否拒绝了运动辅助给出的位置跳变。
+    bool normalMatchJumpRejected = false;   // 本帧是否拒绝了常规模板匹配给出的位置跳变。
+    bool recoveryDirectionRejected = false; // 本帧是否因位移方向拒绝了恢复候选。
+    bool recoveryJumpRejected = false;      // 本帧是否拒绝了恢复候选的大幅位置跳变。
+    bool recoveryStepLimited = false;       // 恢复时限制中心移动步长的标记，当前实现始终返回 false。
 };
 
 Q_DECLARE_METATYPE(TrackResult)
@@ -127,29 +132,31 @@ public:
     static const char *statusName(TrackStatus status);
 
 private:
+    // 单个待评估的匹配结果。图像块可包含选框外围的背景，目标框只描述目标区域。
     struct MatchCandidate
     {
-        bool valid = false;
-        cv::Rect patchRect;
-        cv::Rect2f targetBox;
-        float scale = 1.0f;
-        float appearance = 0.0f;
-        float predictionScore = 0.0f;
-        float motionSupport = 0.5f;
-        float confidence = 0.0f;
-        float anchorConfirmation = 0.0f;
-        float peakToSecondPeakRatio = 1.0f;
-        bool usedAnchor = false;
-        bool usedRecovery = false;
-        bool motionEvidenceAvailable = false;
+        bool valid = false;                   // 是否生成了可供评估的候选。
+        cv::Rect patchRect;                   // 从输入灰度图截取匹配图像块的整数像素矩形。
+        cv::Rect2f targetBox;                 // 候选目标框在输入灰度图中的位置和大小（像素）。
+        float scale = 1.0f;                   // 相对于初始模板的尺寸倍率，1 表示原尺寸。
+        float appearance = 0.0f;              // 候选的外观分，对应输出中的 appearance。
+        float predictionScore = 0.0f;         // 候选中心与参考预测位置的接近程度，越接近分数越高。
+        float motionSupport = 0.5f;           // 候选位置的局部运动支持分，缺少运动掩膜时取中性值 0.5。
+        float confidence = 0.0f;              // 候选综合置信度，范围 0～1。
+        float anchorConfirmation = 0.0f;      // 候选图像块与初始基准模板的相似度。
+        float peakToSecondPeakRatio = 1.0f;   // 最优与次优匹配的代价比，越接近 1 表示两处越难区分。
+        bool usedAnchor = false;              // 是否由基准模板匹配产生。
+        bool usedRecovery = false;            // 是否来自恢复搜索。
+        bool motionEvidenceAvailable = false; // 评估此候选时是否有可用的帧差掩膜。
     };
 
+    // 由相邻帧的局部变化像素得到的观测，valid 为真时其余字段才表示有效观测。
     struct MotionEvidence
     {
-        bool valid = false;
-        cv::Point2f center;
-        int changedPixels = 0;
-        float confidence = 0.0f;
+        bool valid = false;       // 是否有可用的局部运动观测。
+        cv::Point2f center;       // 变化像素外接矩形的中心，坐标相对于输入灰度图（像素）。
+        int changedPixels = 0;    // 检查区域内帧差掩膜的非零像素数。
+        float confidence = 0.0f;  // 本次运动观测的置信度，范围 0～1。
     };
 
     static float normalizeDt(qint64 timestampNs, qint64 previousNs,

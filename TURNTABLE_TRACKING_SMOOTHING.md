@@ -123,6 +123,77 @@ XXX数据率高于或低于 20 ms 时，发送端使用最近一次有效测量�
 每次新测量都会更新绝对目标航迹；下一包根据最新转台反馈和绝对目标重新生成
 轨迹，形成闭环修正。
 
+### 视线角速度模式（无框架角导引头）
+
+部分图像头/激光头只回传视线角速度，没有框架方位角与框架俯仰角，
+`TrackingTargetSmoother` 的角度闭环无法使用。此时改用
+`utils/tracking_los_rate_smoother.h` 中的 `TrackingLosRateSmoother`。
+
+视线角速度是“目标视线角速度 - 转台角速度”的残差，因此残差为 0 只说明
+转台速度已经与目标一致，并不表示转台应该停转。整形器内部维护的是角速度：
+
+```text
+rateCmd     += predictGain * filteredLosRate   每周期累计一次
+positionCmd += rateCmd * dt                    积分成预测角度
+```
+
+例：连续几帧视线角速度都是 `0.002°/s`，当前内部角速度为 `0.004°/s`，
+下一周期按 `0.006°/s` 更新角度；视线角速度为负时反向减小内部角速度，
+直到导引头反馈的视线角速度回到 0。`predictGain = 1.0` 即对应这一行为；
+为兼顾噪声抑制和动态响应，默认取 `0.7`。
+
+| 参数 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `intervalSec` | 0.02 s | `updateFixed()` 使用的固定接收间隔 |
+| `rateFilterTimeConstantSec` | 0.04 s | 视线角速度低通；0 表示关闭 |
+| `rateFilterFastTimeConstantSec` | 0.02 s | 大幅变化时的快速低通 |
+| `rateFilterFastSlewThresholdDegPerSec` | 0.05°/s | 进入快速低通的新旧差值 |
+| `rateFilterFastResetDeltaDegPerSec` | 0.5°/s | 大角速度回落时释放旧滤波状态 |
+| `rateFilterSignResetMinDegPerSec` | 0.006°/s | 超过该值的反号残差绕过低通 |
+| `rateDeadbandDegPerSec` | 0 | 残差死区；0 表示不使用 |
+| `rateSmallSignalDegPerSec` | 0.1°/s | 小信号增益衰减门限；0 表示关闭 |
+| `rateConfirmFrames` | 1 | 连续同号确认帧数；1 表示关闭 |
+| `rateConfirmBypassDegPerSec` | 0.1°/s | 超过该幅值的残差绕过同号确认 |
+| `predictGain` | 0.7 | 每周期累加残差的比例 |
+| `maxRateDegPerSec` | 14.0°/s | 内部角速度上限 |
+| `maxRateAccelerationDegPerSec2` | 60.0°/s² | 内部角速度变化率上限 |
+| `maxLeadDeg` | 5.0° | 预测角相对转台反馈允许的最大超前 |
+
+跟踪良好时，视线角速度会在 0 附近以“几帧正、几帧负、几帧 0”的形式抖动。
+逐帧把这种零均值噪声积分进去，内部角速度会随机游走，转台会去追量化噪声。
+`rateSmallSignalDegPerSec` 在 `|r|` 小于门限时按 `(|r| / 门限)^2` 降低积分
+增益：零均值抖动几乎不被累加，持续的小偏差仍会以较低速度积分。它比硬死区
+更合适——硬死区存在完全不修正的盲区，可能把收敛超调永久保留下来，在率环里
+会变成缓慢的角度漂移。建议门限取实测角速度噪声/量化台阶的 2～3 倍；本批
+50 Hz 图像数据取 `0.1°/s`。
+
+需要额外抑制方向反复时，可把 `rateConfirmFrames` 设为 3：视线角速度方向
+连续保持 3 帧才修正，幅值超过 `rateConfirmBypassDegPerSec` 的大残差不受
+限制。默认关闭，主要依靠小信号增益衰减。
+
+接入方式：
+
+```cpp
+TrackingLosRateSmoother m_outerLosRateSmoother;
+TrackingLosRateSmoother m_middleLosRateSmoother;
+
+// 进入跟踪时从当前反馈角复位
+m_outerLosRateSmoother.reset(m_current_outter_angle);
+m_middleLosRateSmoother.reset(m_current_middle_angle);
+
+// 每 20 ms 收到视线角速度后；符号与滚转坐标变换由调用方完成
+const auto outer = m_outerLosRateSmoother.update(
+    m_current_outter_angle, -yawLosRateDegPerSec, dtSec);
+const auto middle = m_middleLosRateSmoother.update(
+    m_current_middle_angle, pitchLosRateDegPerSec, dtSec);
+m_cmd.angle3 = static_cast<float>(outer.positionDeg);
+m_cmd.angle2 = static_cast<float>(middle.positionDeg);
+```
+
+注意：目标丢失时导引头可能仍回传 `0°/s`，整形器会把残差 0 理解为
+“速度已匹配”，继续按当前角速度积分。因此必须沿用 20 ms 链路的帧编号/
+跟踪状态看门狗，在丢锁时调用 `reset()` 或停止发送跟踪帧。
+
 ## 4. 模式切换与安全
 
 - 进入外引导模式、切换外引导源、修改跟踪周期时清除旧斜坡状态，第一拍从
@@ -144,6 +215,17 @@ XXX数据率高于或低于 20 ms 时，发送端使用最近一次有效测量�
   -o build/tracking_target_smoother_selftest.exe
 
 .\build\tracking_target_smoother_selftest.exe
+```
+
+视线角速度整形器自测：
+
+```powershell
+& 'E:/QT5.12.8/Tools/mingw730_64/bin/g++.exe' `
+  -std=c++14 -Wall -Wextra -Werror `
+  tests/tracking_los_rate_smoother_selftest.cpp `
+  -o build/tracking_los_rate_smoother_selftest.exe
+
+.\build\tracking_los_rate_smoother_selftest.exe
 ```
 
 带量化噪声、伺服滞后和参数扫描的闭环仿真：

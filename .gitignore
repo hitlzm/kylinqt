@@ -8,3 +8,5 @@ docx_task/
 build-csrt-release/
 build-csrt-release-mingw/
 build-image-seeker-simulator/
+tmp/
+tools/
