@@ -135,6 +135,8 @@ else()
       opencv/streamprocessor.cpp
       opencv/targettracker.cpp
       opencv/targettracker.h
+      opencv/kcftracker.cpp
+      opencv/kcftracker.h
       opencv/targettrackingcontroller.cpp
       opencv/targettrackingcontroller.h
       opencv/pixelkalmantracker.cpp 
@@ -215,6 +217,7 @@ if(KYLINQT_BUILD_SELFTESTS)
     add_executable(kylinqt_template_tracker_selftest
         opencv/template_tracker_selftest.cpp
         opencv/targettracker.cpp
+        opencv/kcftracker.cpp
     )
     target_include_directories(kylinqt_template_tracker_selftest
         PRIVATE

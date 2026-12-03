@@ -1,3 +1,4 @@
+#include "opencv/kcftracker.h"
 #include "opencv/targettracker.h"
 #include "opencv/trackingboxdisplayfilter.h"
 
@@ -57,6 +58,25 @@ cv::Mat similarStaticBackground()
     cv::line(frame, cv::Point(112, 71), cv::Point(141, 126),
              cv::Scalar(82), 1);
     return frame;
+}
+
+// 生成一块比显示画面更大的纹理场景，用于模拟镜头/背景平移。
+cv::Mat texturedScene(int width, int height, int seed)
+{
+    cv::Mat scene(height, width, CV_8UC1);
+    cv::RNG rng(seed);
+    rng.fill(scene, cv::RNG::NORMAL, 92.0, 10.0);
+    for (int index = 0; index < 36; ++index) {
+        const int x = rng.uniform(0, width);
+        const int y = rng.uniform(0, height);
+        const int w = rng.uniform(8, 46);
+        const int h = rng.uniform(8, 46);
+        const int value = rng.uniform(36, 214);
+        cv::rectangle(scene, cv::Rect(x, y, w, h), cv::Scalar(value),
+                      rng.uniform(1, 3));
+    }
+    cv::GaussianBlur(scene, scene, cv::Size(3, 3), 0.6);
+    return scene;
 }
 
 void drawSimilarTarget(cv::Mat &frame, const cv::Rect &target)
@@ -140,6 +160,20 @@ void testMovingTarget()
         cv::Mat frame = syntheticFrame(target, 100 + miss, false);
         timestampNs += 33333333;
         const TrackResult result = tracker.process(frame, timestampNs);
+        if (result.status != TrackStatus::Coasting) {
+            std::cerr << "coast miss " << miss
+                      << " status="
+                      << TargetTracker::statusName(result.status)
+                      << " center=(" << result.center.x << ","
+                      << result.center.y << ")"
+                      << " confidence=" << result.confidence
+                      << " appearance=" << result.appearance
+                      << " anchor=" << result.anchorScore
+                      << " kcf=" << result.appearanceFromKcf
+                      << " kcfPsr=" << result.kcfPsr
+                      << " kcfAnchorPsr=" << result.kcfAnchorPsr
+                      << '\n';
+        }
         require(result.status == TrackStatus::Coasting,
                 "missing target uses inertial coasting before lost");
         if (miss > 0) {
@@ -375,11 +409,16 @@ void testMotionAssistParametersAndRecentering()
     require(std::fabs(config.motionAssistWeight - 0.30) < 1.0e-9,
             "motion assist default weight is 0.30");
     require(std::fabs(config.appearanceScoreWeight - 0.40) < 1.0e-9,
-            "appearance score weight defaults to 0.40");
-    require(std::fabs(config.predictionScoreWeight - 0.30) < 1.0e-9,
-            "prediction score weight defaults to 0.30");
-    require(std::fabs(config.motionScoreWeight - 0.30) < 1.0e-9,
-            "motion score weight defaults to 0.30");
+            "template score weight defaults to 0.40");
+    require(std::fabs(config.kcfActiveTemplateWeight - 0.30) < 1.0e-9
+            && std::fabs(config.kcfActiveKcfWeight - 0.30) < 1.0e-9
+            && std::fabs(config.kcfActivePredictionWeight - 0.25) < 1.0e-9
+            && std::fabs(config.kcfActiveMotionWeight - 0.15) < 1.0e-9,
+            "KCF-active score weights default to 0.30/0.30/0.25/0.15");
+    require(std::fabs(config.predictionScoreWeight - 0.35) < 1.0e-9,
+            "prediction score weight defaults to 0.35");
+    require(std::fabs(config.motionScoreWeight - 0.25) < 1.0e-9,
+            "motion score weight defaults to 0.25");
 
     cv::Rect selectedArea(50, 40, 64, 48);
     cv::Rect car(60, 58, 8, 8);
@@ -439,6 +478,24 @@ void testNearStationaryProbeReacquiresAndRecenters()
         drawSimilarTarget(frame, target);
         timestampNs += 33333333;
         const TrackResult result = tracker.process(frame, timestampNs);
+        if (result.status != TrackStatus::Tracking) {
+            std::cerr << "near-stationary frame " << frameIndex
+                      << " status="
+                      << TargetTracker::statusName(result.status)
+                      << " center=(" << result.center.x << ","
+                      << result.center.y << ")"
+                      << " target=(" << target.x + 5 << ","
+                      << target.y + 5 << ")"
+                      << " confidence=" << result.confidence
+                      << " appearance=" << result.appearance
+                      << " anchor=" << result.anchorScore
+                      << " kcf=" << result.appearanceFromKcf
+                      << " psr=" << result.kcfPsr
+                      << " apsr=" << result.kcfAnchorPsr
+                      << " motionAssist=" << result.motionAssisted
+                      << " motionJumpReject="
+                      << result.motionJumpRejected << '\n';
+        }
         require(result.status == TrackStatus::Tracking,
                 "similar-background moving target remains tracked");
 
@@ -571,6 +628,219 @@ void testNearStationarySustainedMotionResumesTracking()
             "confirmed large motion resumes same-color tracking");
     require(motionAssistCount >= 2,
             "sustained motion keeps the motion probe active after recentering");
+}
+
+void testKcfTranslationEstimate()
+{
+    const cv::Rect target(120, 90, 26, 22);
+    const cv::Mat background = syntheticFrame(target, 42, false);
+    cv::Mat first = background.clone();
+    drawSyntheticTarget(first, target);
+
+    KcfTracker kcf;
+    const KcfConfig config;
+    require(kcf.initialize(first, cv::Rect2f(target), config),
+            "KCF initializes on a textured target");
+
+    cv::Rect moved = target;
+    moved.x += 6;
+    moved.y -= 4;
+    cv::Mat next = background.clone();
+    drawSyntheticTarget(next, moved);
+
+    const cv::Point2f searchCenter(
+                target.x + target.width * 0.5f,
+                target.y + target.height * 0.5f);
+    const KcfResult result = kcf.detect(next, searchCenter);
+    require(result.valid, "KCF reports a valid response peak");
+    const cv::Point2f expected(
+                moved.x + moved.width * 0.5f,
+                moved.y + moved.height * 0.5f);
+    const float error = cv::norm(result.center - expected);
+    if (error > 2.0f) {
+        std::cerr << "KCF translation expected=(" << expected.x << ","
+                  << expected.y << ") detected=(" << result.center.x
+                  << "," << result.center.y << ") psr=" << result.psr
+                  << '\n';
+    }
+    require(error <= 2.0f, "KCF estimates the subpixel translation");
+
+    require(kcf.updateModel(next, result.center),
+            "KCF model update succeeds");
+    const KcfResult repeated = kcf.detect(next, result.center);
+    require(repeated.valid
+            && cv::norm(repeated.center - expected) <= 2.0f,
+            "KCF remains locked after a model update");
+}
+
+void testKcfMaintainsTrackingThroughBackgroundPanAndGain()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.maxCoastFrames = 8;
+    tracker.setConfig(config);
+
+    const cv::Mat scene = texturedScene(520, 380, 0x5A5A);
+    const cv::Point targetSceneCenter(240, 190);
+    const cv::Size targetSize(26, 26);
+
+    const auto frameAt = [&](int frameIndex, cv::Rect *targetRect) {
+        const int panX = 3 * frameIndex;
+        const cv::Point sceneCenter(targetSceneCenter.x + 2 * frameIndex,
+                                    targetSceneCenter.y);
+        const cv::Rect sceneTarget(
+                    sceneCenter.x - targetSize.width / 2,
+                    sceneCenter.y - targetSize.height / 2,
+                    targetSize.width, targetSize.height);
+        cv::Mat sceneFrame = scene.clone();
+        drawSyntheticTarget(sceneFrame, sceneTarget);
+        cv::Mat frame = sceneFrame(
+                    cv::Rect(panX, 0, 320, 240)).clone();
+        // 逐帧压暗模拟曝光/光照变化；灰度 SSD 的锚点相似度和代价分
+        // 会随增益下降，而 HOG 特征的单元归一化对此不敏感。
+        const double gain = std::pow(0.9, frameIndex);
+        frame.convertTo(frame, CV_8UC1, gain, 0.0);
+        *targetRect = cv::Rect(sceneTarget.x - panX, sceneTarget.y,
+                               sceneTarget.width, sceneTarget.height);
+        return frame;
+    };
+
+    cv::Rect targetRect;
+    cv::Mat first = frameAt(0, &targetRect);
+    require(tracker.initialize(first, cv::Rect2f(targetRect), 0),
+            "background-pan initialization");
+
+    bool kcfTookOver = false;
+    qint64 timestampNs = 0;
+    for (int frameIndex = 1; frameIndex <= 18; ++frameIndex) {
+        cv::Mat frame = frameAt(frameIndex, &targetRect);
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+        if (result.status != TrackStatus::Tracking) {
+            std::cerr << "background-pan frame " << frameIndex
+                      << " status="
+                      << TargetTracker::statusName(result.status)
+                      << " center=(" << result.center.x << ","
+                      << result.center.y << ")"
+                      << " target=("
+                      << targetRect.x + targetRect.width * 0.5f << ","
+                      << targetRect.y + targetRect.height * 0.5f << ")"
+                      << " confidence=" << result.confidence
+                      << " appearance=" << result.appearance
+                      << " anchor=" << result.anchorScore
+                      << " kcf=" << result.appearanceFromKcf
+                      << " psr=" << result.kcfPsr << '\n';
+        }
+        require(result.status == TrackStatus::Tracking,
+                "background pan keeps the target tracked");
+        require(centerError(result, targetRect) <= 7.0f,
+                "background pan keeps the target centered");
+        kcfTookOver = kcfTookOver || result.appearanceFromKcf;
+    }
+    require(kcfTookOver,
+            "KCF takes over when SSD anchor confirmation degrades");
+}
+
+void testKcfPredictionPriorSuppressesBackgroundDistractor()
+{
+    const cv::Rect target(120, 90, 26, 22);
+    const cv::Mat background = syntheticFrame(target, 77, false);
+    cv::Mat first = background.clone();
+    drawSyntheticTarget(first, target);
+
+    KcfTracker kcf;
+    const KcfConfig config;
+    require(kcf.initialize(first, cv::Rect2f(target), config),
+            "prediction-prior KCF initialization");
+
+    // 真目标小幅移动；同时在预测路径旁边放一个与初始模板完全相同的
+    // 背景干扰物。没有位置先验时，完全相同的干扰物更容易取得高响应。
+    cv::Rect trueTarget = target;
+    trueTarget.x += 6;
+    trueTarget.y -= 2;
+    cv::Rect distractor = target;
+    distractor.x += 20;
+    cv::Mat next = background.clone();
+    drawSyntheticTarget(next, trueTarget);
+    drawSyntheticTarget(next, distractor);
+
+    const cv::Point2f searchCenter(
+                target.x + target.width * 0.5f,
+                target.y + target.height * 0.5f);
+    const KcfResult result = kcf.detect(next, searchCenter);
+    require(result.valid, "prediction-prior target detected");
+    const cv::Point2f expected(
+                trueTarget.x + trueTarget.width * 0.5f,
+                trueTarget.y + trueTarget.height * 0.5f);
+    const cv::Point2f distractorCenter(
+                distractor.x + distractor.width * 0.5f,
+                distractor.y + distractor.height * 0.5f);
+    const float error = cv::norm(result.center - expected);
+    const float distractorError = cv::norm(
+                result.center - distractorCenter);
+    if (error > 4.0f || distractorError <= error + 6.0f) {
+        std::cerr << "prediction-prior expected=(" << expected.x << ","
+                  << expected.y << ") detected=(" << result.center.x
+                  << "," << result.center.y << ") distractor=("
+                  << distractorCenter.x << "," << distractorCenter.y
+                  << ") psr=" << result.psr << '\n';
+    }
+    require(error <= 4.0f && distractorError > error + 6.0f,
+            "prediction prior keeps KCF off a background distractor");
+}
+
+void testCoastingSearchScalesWithSelectionBox()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.maxCoastFrames = 8;
+    tracker.setConfig(config);
+
+    const cv::Mat background = texturedScene(640, 480, 0x77AA);
+    cv::Rect target(168, 208, 64, 64);
+    cv::Mat first = background.clone();
+    drawSyntheticTarget(first, target);
+    require(tracker.initialize(first, cv::Rect2f(target), 0),
+            "coasting-range initialization");
+
+    qint64 timestampNs = 0;
+    for (int frameIndex = 1; frameIndex <= 3; ++frameIndex) {
+        target.x += 4;
+        cv::Mat frame = background.clone();
+        drawSyntheticTarget(frame, target);
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+        require(result.status == TrackStatus::Tracking,
+                "coasting-range target starts tracked");
+    }
+
+    for (int miss = 0; miss < 2; ++miss) {
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(
+                    background.clone(), timestampNs);
+        require(result.status == TrackStatus::Coasting,
+                "coasting-range uses prediction while target is missing");
+    }
+
+    // 目标在预测位置前方约 2 倍选框长边处重新出现，并继续同向运动。
+    // 常规 40 px 搜索和 96 px 恢复窗都覆盖不到，必须依赖按选框尺寸
+    // 放大的丢帧搜索半径。
+    target.x = target.x + 130;
+    bool recovered = false;
+    for (int frameIndex = 0; frameIndex < 4; ++frameIndex) {
+        cv::Mat frame = background.clone();
+        drawSyntheticTarget(frame, target);
+        timestampNs += 33333333;
+        const TrackResult result = tracker.process(frame, timestampNs);
+        if (result.status == TrackStatus::Tracking
+                && centerError(result, target) <= 8.0f) {
+            recovered = true;
+            break;
+        }
+        target.x += 6;
+    }
+    require(recovered,
+            "coasting search range scales with the selection box size");
 }
 
 void testTrackingBoxDisplayFilter()
@@ -775,6 +1045,10 @@ int main()
     testTrackingBoxDisplayFilter();
     testAmbiguousPeakRejected();
     testNormalMatchAbsoluteDisplacementGate();
+    testKcfTranslationEstimate();
+    testKcfMaintainsTrackingThroughBackgroundPanAndGain();
+    testKcfPredictionPriorSuppressesBackgroundDistractor();
+    testCoastingSearchScalesWithSelectionBox();
     testInvalidInitialization();
     std::cout << "template_tracker_selftest: PASS\n";
     return 0;

@@ -600,7 +600,9 @@ void StreamProcessor::processFrame() {
                                 "motionAssist=%9 normalJumpReject=%10 "
                                 "motionJumpRejected=%11 recoveryReject=%12 "
                                 "recoveryJumpReject=%13 "
-                                "recoveryStepLimited=%14")
+                                "recoveryStepLimited=%14 "
+                                "kcf=%15 kcfPsr=%16 kcfAnchorPsr=%17 "
+                                "kcfModelUpdated=%18")
                             .arg(cvRound(result.center.x))
                             .arg(cvRound(result.center.y))
                             .arg(cvRound(displayResult.center.x))
@@ -614,7 +616,11 @@ void StreamProcessor::processFrame() {
                             .arg(result.motionJumpRejected ? 1 : 0)
                             .arg(result.recoveryDirectionRejected ? 1 : 0)
                             .arg(result.recoveryJumpRejected ? 1 : 0)
-                            .arg(result.recoveryStepLimited ? 1 : 0);
+                            .arg(result.recoveryStepLimited ? 1 : 0)
+                            .arg(result.appearanceFromKcf ? 1 : 0)
+                            .arg(static_cast<double>(result.kcfPsr), 0, 'f', 2)
+                            .arg(static_cast<double>(result.kcfAnchorPsr), 0, 'f', 2)
+                            .arg(result.kcfModelUpdated ? 1 : 0);
                     qDebug().noquote() << line;
                 }
             }

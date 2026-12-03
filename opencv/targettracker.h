@@ -7,6 +7,8 @@
 #include <opencv2/core.hpp>
 #include <opencv2/video/tracking.hpp>
 
+#include "kcftracker.h"
+
 // 单目标局部模板跟踪配置。默认值对应
 // 《飞腾 D2000 单目标运动跟踪 Qt C++ 工程实现方案》的起始参数。
 struct TrackConfig
@@ -33,9 +35,14 @@ struct TrackConfig
     double minAppearance = 0.35;             // 接受候选时使用的最低外观分。
     double minAnchorConfirmation = 0.30;     // 接受候选时使用的最低基准模板相似度。
     double updateAnchorConfirmation = 0.50;  // 更新当前模板所需的最低基准模板相似度。
-    double appearanceScoreWeight = 0.40;     // 综合评分中外观相似度的权重。
-    double predictionScoreWeight = 0.30;     // 综合评分中候选位置与预测位置接近程度的权重。
-    double motionScoreWeight = 0.30;         // 综合评分中局部运动支持分的权重。
+    double appearanceScoreWeight = 0.40;     // KCF 不可用时，模板匹配得分的权重。
+    double predictionScoreWeight = 0.35;     // KCF 不可用时，预测位置得分的权重。
+    double motionScoreWeight = 0.25;         // KCF 不可用时，局部运动得分的权重。
+    // KCF 可用且未被局部运动否定时，四路得分共同决定框位置。
+    double kcfActiveTemplateWeight = 0.30;   // 模板匹配得分权重。
+    double kcfActiveKcfWeight = 0.30;        // KCF 响应得分权重。
+    double kcfActivePredictionWeight = 0.25; // Kalman 预测位置权重。
+    double kcfActiveMotionWeight = 0.15;     // 局部运动权重。
     double maxUpdateDisplacementRatio = 0.85; // 模板更新时，用于按目标框长边折算允许位移的比例。
     double maxVelocityPxPerSec = 1500.0;     // 图像平面速度大小的上限（像素/秒）。
     double templateAlpha = 0.10;             // 更新当前模板时，新图像块所占的权重。
@@ -43,6 +50,10 @@ struct TrackConfig
     int templateUpdateStableFrames = 3;      // 更新当前模板所需的连续稳定帧数。
     int maxCoastFrames = 60;                 // 未接受观测时，允许连续输出预测位置的帧数。
     int lostFrames = 15;                     // 预留的丢失帧数参数，当前丢失判定使用 maxCoastFrames。
+    double coastSearchMarginRatio = 2.0;     // 丢帧时搜索半径按目标框长边放大的倍率。
+    int coastSearchMarginMaxPx = 200;        // 丢帧搜索半径上限（像素），防止退化到全图匹配。
+    double kcfMotionConsistencySupport = 0.15; // KCF 峰处运动支持低于该值时判定为被静止背景吸住，
+                                               // 本帧不采用 KCF 位置，KCF 得分对模板候选取中性。
 
     bool enableMotionGate = true;                     // 是否使用局部帧差提供运动证据。
     int motionAssistIntervalFrames = 6;               // 周期性运动辅助检查的间隔（帧），0 关闭周期检查。
@@ -54,6 +65,11 @@ struct TrackConfig
     int nearStationaryLargeJumpConfirmFrames = 2;     // 近静止时，确认大幅位置跳变所需的连续帧数。
     int nearStationaryMotionHoldFrames = 12;          // 重新定位后继续检查局部运动的帧数。
     bool enableGmmInitCheck = false;                  // 预留的高斯混合模型初始化检查开关，当前实现未读取。
+
+    // KCF 备用外观模型。灰度 SSD 模板每帧用“当前模板 + 初始模板”
+    // 各自匹配，与 KCF 响应得分、Kalman 预测分和运动分相加后取最大。
+    bool enableKcf = true;                            // 是否启用 KCF 外观候选。
+    KcfConfig kcf;                                    // KCF 特征、核和更新参数。
 };
 
 enum class TrackStatus
@@ -88,6 +104,10 @@ struct TrackResult
     bool recoveryDirectionRejected = false; // 本帧是否因位移方向拒绝了恢复候选。
     bool recoveryJumpRejected = false;      // 本帧是否拒绝了恢复候选的大幅位置跳变。
     bool recoveryStepLimited = false;       // 恢复时限制中心移动步长的标记，当前实现始终返回 false。
+    bool appearanceFromKcf = false;         // 本帧采用的观测是否来自 KCF 响应峰。
+    bool kcfModelUpdated = false;           // 本帧是否更新了 KCF 外观模型。
+    float kcfPsr = 0.0f;                    // KCF 当前模型的峰值旁瓣比。
+    float kcfAnchorPsr = 0.0f;              // KCF 长期记忆模型的峰值旁瓣比。
 };
 
 Q_DECLARE_METATYPE(TrackResult)
@@ -144,6 +164,8 @@ private:
         float motionSupport = 0.5f;           // 候选位置的局部运动支持分，缺少运动掩膜时取中性值 0.5。
         float confidence = 0.0f;              // 候选综合置信度，范围 0～1。
         float anchorConfirmation = 0.0f;      // 候选图像块与初始基准模板的相似度。
+        float kcfScore = 0.5f;                // KCF 响应在该候选位置的归一化支持度。
+        float kcfAnchorConfidence = 0.0f;     // KCF 长期模型在检测峰处的确认（仅 KCF 候选）。
         float peakToSecondPeakRatio = 1.0f;   // 最优与次优匹配的代价比，越接近 1 表示两处越难区分。
         bool usedAnchor = false;              // 是否由基准模板匹配产生。
         bool usedRecovery = false;            // 是否来自恢复搜索。
@@ -196,12 +218,29 @@ private:
                                        bool allowMultiScale,
                                        bool usedRecovery,
                                        const cv::Rect &motionProbeRect);
+    MatchCandidate makeKcfCandidate(const cv::Mat &gray,
+                                    const KcfResult &kcfResult,
+                                    const cv::Point2f &predictionReference,
+                                    float searchRadius) const;
+    float fusedCandidateConfidence(const MatchCandidate &candidate) const;
+    static float kcfResponseAt(const KcfResult &kcf,
+                               const cv::Point2f &center);
+    bool templateScoresAt(const cv::Mat &gray,
+                          const cv::Point2f &center,
+                          float *currentScore,
+                          float *anchorScore) const;
     void updateCurrentTemplate(const cv::Mat &matchedPatch);
 
     TrackConfig m_config;
     TrackStatus m_status = TrackStatus::Idle;
     cv::KalmanFilter m_kalman;
     bool m_kalmanReady = false;
+
+    KcfTracker m_kcf;
+    bool m_kcfInitialized = false;
+    int m_kcfReinitCooldownFrames = 0;
+    KcfResult m_lastKcfResult;
+    bool m_kcfContradictedThisFrame = false;
 
     cv::Mat m_anchorTemplate;
     cv::Mat m_currentTemplate;

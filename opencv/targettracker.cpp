@@ -142,8 +142,31 @@ void TargetTracker::setConfig(const TrackConfig &config)
         m_config.motionScoreWeight /= scoreWeightSum;
     } else {
         m_config.appearanceScoreWeight = 0.40;
-        m_config.predictionScoreWeight = 0.30;
-        m_config.motionScoreWeight = 0.30;
+        m_config.predictionScoreWeight = 0.35;
+        m_config.motionScoreWeight = 0.25;
+    }
+    m_config.kcfActiveTemplateWeight = clamp01(
+                static_cast<float>(m_config.kcfActiveTemplateWeight));
+    m_config.kcfActiveKcfWeight = clamp01(
+                static_cast<float>(m_config.kcfActiveKcfWeight));
+    m_config.kcfActivePredictionWeight = clamp01(
+                static_cast<float>(m_config.kcfActivePredictionWeight));
+    m_config.kcfActiveMotionWeight = clamp01(
+                static_cast<float>(m_config.kcfActiveMotionWeight));
+    const double kcfWeightSum = m_config.kcfActiveTemplateWeight
+            + m_config.kcfActiveKcfWeight
+            + m_config.kcfActivePredictionWeight
+            + m_config.kcfActiveMotionWeight;
+    if (kcfWeightSum > 1.0e-9) {
+        m_config.kcfActiveTemplateWeight /= kcfWeightSum;
+        m_config.kcfActiveKcfWeight /= kcfWeightSum;
+        m_config.kcfActivePredictionWeight /= kcfWeightSum;
+        m_config.kcfActiveMotionWeight /= kcfWeightSum;
+    } else {
+        m_config.kcfActiveTemplateWeight = 0.30;
+        m_config.kcfActiveKcfWeight = 0.30;
+        m_config.kcfActivePredictionWeight = 0.25;
+        m_config.kcfActiveMotionWeight = 0.15;
     }
     m_config.maxUpdateDisplacementRatio = std::max(
                 0.0, m_config.maxUpdateDisplacementRatio);
@@ -174,6 +197,12 @@ void TargetTracker::setConfig(const TrackConfig &config)
     m_config.maxCoastFrames = std::max(1, m_config.maxCoastFrames);
     m_config.lostFrames = std::max(m_config.maxCoastFrames,
                                    m_config.lostFrames);
+    m_config.coastSearchMarginRatio = std::max(
+                0.0, m_config.coastSearchMarginRatio);
+    m_config.coastSearchMarginMaxPx = std::max(
+                m_config.maxSearchMarginPx, m_config.coastSearchMarginMaxPx);
+    m_config.kcfMotionConsistencySupport = clamp01(
+                static_cast<float>(m_config.kcfMotionConsistencySupport));
 }
 
 const char *TargetTracker::statusName(TrackStatus status)
@@ -192,6 +221,11 @@ void TargetTracker::reset()
 {
     m_status = TrackStatus::Idle;
     m_kalmanReady = false;
+    m_kcf.reset();
+    m_kcfInitialized = false;
+    m_kcfReinitCooldownFrames = 0;
+    m_lastKcfResult = KcfResult();
+    m_kcfContradictedThisFrame = false;
     m_anchorTemplate.release();
     m_currentTemplate.release();
     m_previousGray.release();
@@ -285,6 +319,11 @@ bool TargetTracker::initialize(const cv::Mat &gray,
     m_hasLastAcceptedCenter = true;
     m_lastAcceptedAppearance = 1.0f;
     m_lastAcceptedMotionSupport = 0.5f;
+    // KCF 初始化失败（例如选框内几乎没有纹理）不影响灰度模板通道。
+    if (m_config.enableKcf) {
+        m_kcfInitialized = m_kcf.initialize(
+                    gray, m_selectedBox, m_config.kcf);
+    }
     m_status = TrackStatus::Tracking;
     return true;
 }
@@ -333,17 +372,35 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
     const int baseMargin = clampInt(
                 cvRound(0.25f * std::max(m_targetSize.width,
                                          m_targetSize.height)), 4, 16);
+    const bool wasCoasting = m_coastFrames > 0;
     int searchRadius = clampInt(
                 cvRound(2.0f * predictedSpeed * dt + baseMargin),
                 m_config.minSearchMarginPx,
                 m_config.maxSearchMarginPx);
-    if (m_coastFrames > 0) {
-        searchRadius = clampInt(cvRound(searchRadius * 1.5f),
-                                m_config.minSearchMarginPx,
-                                m_config.maxSearchMarginPx);
+    if (wasCoasting) {
+        // 丢帧后不确定目标是否仍在原搜索范围内。按选框长边的倍数
+        // 扩大搜索，让重新出现的弱目标有机会进入候选评分。
+        const int targetExtent = cvRound(
+                    std::max(m_targetSize.width, m_targetSize.height));
+        const int coastRadius = cvRound(
+                    m_config.coastSearchMarginRatio * targetExtent);
+        searchRadius = clampInt(
+                    std::max(searchRadius, coastRadius),
+                    m_config.minSearchMarginPx,
+                    m_config.coastSearchMarginMaxPx);
+    }
+    if (m_kcfReinitCooldownFrames > 0) {
+        --m_kcfReinitCooldownFrames;
     }
 
-    const bool wasCoasting = m_coastFrames > 0;
+    // KCF 在当前 Kalman 预测位置计算响应图。检测只读模型，
+    // 模型更新在观测通过门控后统一执行。
+    KcfResult kcfResult;
+    if (m_config.enableKcf && m_kcfInitialized) {
+        kcfResult = m_kcf.detect(gray, predictedCenter);
+    }
+    m_lastKcfResult = kcfResult;
+
     const bool motionHoldActive =
             m_nearStationaryMotionHoldFrames > 0;
     if (m_nearStationaryMotionHoldFrames > 0) {
@@ -367,18 +424,33 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                     gray.size());
     }
 
-    cv::Rect searchRect = dynamicSearchRect(predictedCenter, dt);
+    cv::Rect searchRect = dynamicSearchRect(
+                predictedCenter, dt, searchRadius);
     MatchCandidate best = chooseBestCandidate(
                 gray, searchRect, predictedCenter,
                 static_cast<float>(searchRadius),
                 wasCoasting || m_status == TrackStatus::Coasting,
                 false, motionProbeRect);
 
+    // 统一评分：模板匹配（当前模板 + 初始模板）、KCF 响应、Kalman
+    // 预测位置和局部运动四项加权求和，总分最高的候选就是下一帧框。
     const auto isAccepted = [this](const MatchCandidate &candidate) {
+        const double templateEvidence =
+                0.80 * candidate.appearance
+                + 0.20 * candidate.anchorConfirmation;
+        const bool kcfEffective = m_lastKcfResult.valid
+                && !m_kcfContradictedThisFrame;
+        // KCF 有效时，模板分或 KCF 分任一足够强就认为外观成立；
+        // KCF 无效/被运动否定时保持原有模板外观门限。
+        const double appearanceEvidence = kcfEffective
+                ? std::max(templateEvidence,
+                           static_cast<double>(candidate.kcfScore))
+                : templateEvidence;
         return candidate.valid
                 && candidate.confidence >= m_config.acceptConfidence
-                && candidate.appearance >= m_config.minAppearance
-                && candidate.anchorConfirmation
+                && appearanceEvidence >= m_config.minAppearance
+                && std::max(candidate.anchorConfirmation,
+                            candidate.kcfAnchorConfidence)
                    >= m_config.minAnchorConfirmation
                 && (candidate.peakToSecondPeakRatio
                     <= static_cast<float>(
@@ -388,6 +460,30 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                            >= static_cast<float>(
                                m_config.ambiguousPeakMinMotionSupport)));
     };
+
+    bool kcfObservationUsed = false;
+    MatchCandidate kcfCandidate;
+    const bool ssdBestAccepted = isAccepted(best);
+    // 局部帧差指明目标在别处，而 KCF 峰落在静止背景上：本帧放弃
+    // KCF 位置，并让 KCF 分对模板候选取中性，避免背景吸住跟踪框。
+    const bool kcfMotionContradicted = m_config.enableMotionGate
+            && m_hasMotionMask && kcfResult.valid
+            && motionSupportAt(kcfResult.center, m_targetSize)
+               < static_cast<float>(m_config.kcfMotionConsistencySupport);
+    if (m_config.enableKcf && m_kcfInitialized && kcfResult.valid
+            && !kcfMotionContradicted) {
+        kcfCandidate = makeKcfCandidate(
+                    gray, kcfResult, predictedCenter,
+                    static_cast<float>(searchRadius));
+        const bool kcfAccepted = isAccepted(kcfCandidate);
+        // 两个通道都参与统一评分；总分更高者作为本帧观测。
+        if (kcfAccepted
+                && (!ssdBestAccepted
+                    || kcfCandidate.confidence > best.confidence)) {
+            best = kcfCandidate;
+            kcfObservationUsed = true;
+        }
+    }
 
     bool normalMatchJumpRejected = false;
     const auto exceedsNormalMatchGate =
@@ -418,6 +514,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         // 普通搜索不是大位移豁免通道。超过绝对步长限制后清空候选，
         // 由下方恢复搜索执行方向、运动证据和连续帧确认。
         best = MatchCandidate();
+        kcfObservationUsed = false;
         normalMatchJumpRejected = true;
     }
 
@@ -496,6 +593,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                     }
 
                     best = recentered;
+                    kcfObservationUsed = false;
                     const int assistRadius = clampInt(
                                 cvRound(std::max(m_targetSize.width,
                                                  m_targetSize.height) * 0.35f),
@@ -539,6 +637,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                                 || assisted.anchorConfirmation
                                    > best.anchorConfirmation + 0.03f)) {
                         best = assisted;
+                        kcfObservationUsed = false;
                         searchRect = assistSearchRect;
                     }
                     if (usedMotionAssist) {
@@ -562,11 +661,14 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
     bool recoveryMotionConfirmed = false;
     if (!isAccepted(best) && !motionOnlyAccepted) {
         const MatchCandidate normalBest = best;
+        const int recoveryLimit = std::max(
+                    m_config.recoverySearchMarginPx,
+                    m_config.coastSearchMarginMaxPx);
         const int recoveryRadius = clampInt(
                     std::max(searchRadius * 2,
                              m_config.recoverySearchMarginPx),
                     m_config.minSearchMarginPx,
-                    m_config.recoverySearchMarginPx);
+                    recoveryLimit);
         const cv::Rect predictedRecoveryRect =
                 dynamicSearchRect(predictedCenter, dt, recoveryRadius);
         MatchCandidate predictedRecovery = chooseBestCandidate(
@@ -793,6 +895,12 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                     static_cast<float>(m_config.maxUpdateDisplacementRatio
                                        * std::max(m_targetSize.width,
                                                   m_targetSize.height)));
+        // KCF 模型更新比灰度模板更保守：只接受与目标尺寸相比很小、
+        // 且与 Kalman 预测基本一致的位置，避免背景峰进入训练样本。
+        const float kcfUpdateDisplacementLimit = std::max(
+                    6.0f,
+                    0.50f * std::max(m_targetSize.width,
+                                     m_targetSize.height));
         const float predictionResidual =
                 cv::norm(measurementCenter - predictedCenter);
         const float predictionTolerance = std::max(
@@ -905,6 +1013,9 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         result.currentScore = templateSimilarity(
                     m_currentTemplate, best.patchRect.size().width
                     ? gray(best.patchRect) : m_currentTemplate);
+        result.appearanceFromKcf = kcfObservationUsed;
+        result.kcfPsr = kcfResult.psr;
+        result.kcfAnchorPsr = kcfResult.anchorPsr;
 
         if (!wasCoasting
                 && !usedRecoverySearch
@@ -921,9 +1032,45 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                 && (!m_config.enableMotionGate
                     || best.motionSupport >= 0.15f)
                 && best.patchRect.width > 0
-                && best.patchRect.height > 0) {
+                && best.patchRect.height > 0
+                && best.patchRect.size() == m_anchorTemplate.size()) {
             updateCurrentTemplate(gray(best.patchRect));
             result.templateUpdated = true;
+        }
+
+        // KCF 模型只在观测与最终位置一致、置信度和长期确认都足够时
+        // 学习，恢复帧和运动辅助帧都冻结，避免把背景变化学进目标模型。
+        if (m_config.enableKcf && m_kcfInitialized && kcfResult.valid
+                && !wasCoasting
+                && !usedRecoverySearch
+                && !usedMotionAssist
+                && !rapidCameraJump
+                && m_templateUpdateFreezeFrames == 0
+                && kcfResult.psr
+                   >= static_cast<float>(m_config.kcf.updateMinPsr)
+                && kcfResult.anchorPsr
+                   >= static_cast<float>(m_config.kcf.anchorMinPsr)
+                && cv::norm(kcfResult.center - measurementCenter)
+                   <= kcfUpdateDisplacementLimit
+                && predictionResidual <= kcfUpdateDisplacementLimit
+                && (!m_config.enableMotionGate
+                    || kcfCandidate.motionSupport >= 0.15f)
+                && updateDisplacement <= maxUpdateDisplacement) {
+            result.kcfModelUpdated = m_kcf.updateModel(
+                        gray, measurementCenter);
+        }
+
+        // 确认大跳变或近静止重定位后，旧模型中的背景上下文已经失效，
+        // 在新位置重建 KCF。冷却帧避免重定位期间逐帧重建。
+        const bool kcfNeedsRebase = rapidCameraJump
+                || recoveryMotionConfirmed || motionRecentered;
+        if (m_config.enableKcf && kcfNeedsRebase
+                && m_kcfReinitCooldownFrames == 0) {
+            m_kcfInitialized = m_kcf.initialize(
+                        gray,
+                        targetBoxAt(measurementCenter, m_targetSize),
+                        m_config.kcf);
+            m_kcfReinitCooldownFrames = 5;
         }
     } else {
         ++m_coastFrames;
@@ -948,6 +1095,8 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
             result.appearance = best.valid ? best.appearance : 0.0f;
             result.peakUniqueness = clamp01(
                         1.0f - best.peakToSecondPeakRatio);
+            result.kcfPsr = kcfResult.psr;
+            result.kcfAnchorPsr = kcfResult.anchorPsr;
             result.motionJumpRejected = motionJumpRejected;
             result.normalMatchJumpRejected = normalMatchJumpRejected;
             result.recoveryDirectionRejected = recoveryDirectionRejected;
@@ -973,13 +1122,17 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         result.appearance = best.valid ? best.appearance : 0.0f;
         result.peakUniqueness = clamp01(
                     1.0f - best.peakToSecondPeakRatio);
+        result.kcfPsr = kcfResult.psr;
+        result.kcfAnchorPsr = kcfResult.anchorPsr;
         result.motionJumpRejected = motionJumpRejected;
         result.normalMatchJumpRejected = normalMatchJumpRejected;
         result.recoveryDirectionRejected = recoveryDirectionRejected;
         result.recoveryJumpRejected = recoveryJumpRejected;
         result.recoveryStepLimited = recoveryStepLimited;
         m_consecutiveStableFrames = 0;
-        m_nearStationaryFrames = 0;
+        // 不在这里清零近静止计数：本帧即使只能输出预测位置，下一帧
+        // 仍应允许局部运动探针尝试把目标重新拉回，而不是等满
+        // Coasting 帧数后直接 Lost。
     }
 
     m_previousGray = gray.clone();
@@ -1118,14 +1271,21 @@ cv::Rect TargetTracker::dynamicSearchRect(
                 m_config.minSearchMarginPx,
                 m_config.maxSearchMarginPx);
     if (m_coastFrames > 0) {
-        radius = clampInt(cvRound(radius * 1.5f),
-                          m_config.minSearchMarginPx,
-                          m_config.maxSearchMarginPx);
+        // 丢帧后不确定目标是否仍在原搜索范围内。按选框长边的倍数
+        // 扩大搜索，让重新出现的弱目标有机会进入候选评分。
+        const int targetExtent = cvRound(
+                    std::max(m_targetSize.width, m_targetSize.height));
+        const int coastRadius = cvRound(
+                    m_config.coastSearchMarginRatio * targetExtent);
+        radius = clampInt(
+                    std::max(radius, coastRadius),
+                    m_config.minSearchMarginPx,
+                    m_config.coastSearchMarginMaxPx);
     }
     if (radiusOverride >= 0) {
-        radius = clampInt(radiusOverride,
-                          m_config.minSearchMarginPx,
-                          m_config.recoverySearchMarginPx);
+        radius = clampInt(radiusOverride, m_config.minSearchMarginPx,
+                          std::max(m_config.recoverySearchMarginPx,
+                                   m_config.coastSearchMarginMaxPx));
     }
 
     const int desiredWidth = templateSize.width
@@ -1360,6 +1520,13 @@ void TargetTracker::prepareMotionMask(const cv::Mat &gray,
         m_motionMask.release();
         return;
     }
+    if (cv::countNonZero(m_motionMask)
+            > static_cast<int>(unionRect.area() * 0.45)) {
+        // 大面积变化更像镜头摇动、全局背景运动或光照突变。此时帧差
+        // 无法区分目标，运动项退回中性值，避免给所有候选无条件加分。
+        m_motionMask.release();
+        return;
+    }
 
     m_motionUnionRect = unionRect;
     m_hasMotionMask = true;
@@ -1515,6 +1682,11 @@ TargetTracker::MatchCandidate TargetTracker::chooseBestCandidate(
     }
 
     prepareMotionMask(gray, searchRect, motionProbeRect);
+    m_kcfContradictedThisFrame = m_config.enableMotionGate
+            && m_hasMotionMask && m_lastKcfResult.valid
+            && motionSupportAt(m_lastKcfResult.center, m_targetSize)
+               < static_cast<float>(m_config.kcfMotionConsistencySupport);
+    const bool kcfContradicted = m_kcfContradictedThisFrame;
 
     MatchCandidate best;
     for (MatchCandidate &candidate : candidates) {
@@ -1524,27 +1696,25 @@ TargetTracker::MatchCandidate TargetTracker::chooseBestCandidate(
             continue;
         }
 
+        const cv::Point2f candidateCenter(
+                    candidate.targetBox.x
+                    + candidate.targetBox.width * 0.5f,
+                    candidate.targetBox.y
+                    + candidate.targetBox.height * 0.5f);
         candidate.motionSupport = motionSupportAt(
-                    cv::Point2f(candidate.targetBox.x
-                                + candidate.targetBox.width * 0.5f,
-                                candidate.targetBox.y
-                                + candidate.targetBox.height * 0.5f),
+                    candidateCenter,
                     cv::Size2f(candidate.targetBox.width,
                                candidate.targetBox.height));
         candidate.motionEvidenceAvailable = m_hasMotionMask;
         candidate.usedRecovery = usedRecovery;
+        // KCF 响应图在上一帧检测位置给出，对模板候选同样采样一次，
+        // 使两个外观通道进入同一个总分。KCF 被局部运动证据否定时
+        // 取中性 0.5，不拖累模板候选。
+        candidate.kcfScore = kcfContradicted
+                ? 0.5f
+                : kcfResponseAt(m_lastKcfResult, candidateCenter);
 
-        const double appearanceEvidence =
-                0.80 * candidate.appearance
-                + 0.20 * candidate.anchorConfirmation;
-        const double cost =
-                m_config.appearanceScoreWeight
-                    * (1.0 - appearanceEvidence)
-                + m_config.predictionScoreWeight
-                    * (1.0 - candidate.predictionScore)
-                + m_config.motionScoreWeight
-                    * (1.0 - candidate.motionSupport);
-        candidate.confidence = clamp01(static_cast<float>(1.0 - cost));
+        candidate.confidence = fusedCandidateConfidence(candidate);
 
         if (!best.valid
                 || candidate.confidence > best.confidence
@@ -1554,6 +1724,173 @@ TargetTracker::MatchCandidate TargetTracker::chooseBestCandidate(
         }
     }
     return best;
+}
+
+float TargetTracker::fusedCandidateConfidence(
+        const MatchCandidate &candidate) const
+{
+    const double templateEvidence =
+            0.80 * candidate.appearance
+            + 0.20 * candidate.anchorConfirmation;
+    const bool kcfEffective = m_lastKcfResult.valid
+            && !m_kcfContradictedThisFrame;
+    if (kcfEffective) {
+        // KCF 可用：模板、KCF、预测、运动四路得分加权求和。
+        // 模板证据很弱（背景变化或光照变化导致模板失效）而 KCF 仍然
+        // 强时，把模板权重按缺口比例转移给 KCF，避免失效的模板权重
+        // 把可用观测压到接受阈值以下。
+        double templateWeight = m_config.kcfActiveTemplateWeight;
+        double kcfWeight = m_config.kcfActiveKcfWeight;
+        const double templateDeficit = clamp01(
+                    static_cast<float>((0.30 - templateEvidence) / 0.30));
+        if (templateDeficit > 0.0 && candidate.kcfScore > 0.60) {
+            const double transfer = templateWeight * templateDeficit;
+            templateWeight -= transfer;
+            kcfWeight += transfer;
+        }
+        const double score =
+                templateWeight * templateEvidence
+                + kcfWeight * candidate.kcfScore
+                + m_config.kcfActivePredictionWeight
+                    * candidate.predictionScore
+                + m_config.kcfActiveMotionWeight
+                    * candidate.motionSupport;
+        return clamp01(static_cast<float>(score));
+    }
+    // KCF 不可用或被局部运动否定：完全退回原有模板/预测/运动三路评分。
+    const double score =
+            m_config.appearanceScoreWeight * templateEvidence
+            + m_config.predictionScoreWeight * candidate.predictionScore
+            + m_config.motionScoreWeight * candidate.motionSupport;
+    return clamp01(static_cast<float>(score));
+}
+
+float TargetTracker::kcfResponseAt(const KcfResult &kcf,
+                                   const cv::Point2f &center)
+{
+    if (!kcf.valid || kcf.responseMap.empty()
+            || kcf.responsePeak <= 1.0e-6f || kcf.cellSize <= 0
+            || kcf.responseScaleX <= 1.0e-6
+            || kcf.responseScaleY <= 1.0e-6) {
+        // KCF 没有可靠观测时保持中性，不让缺失的通道压低所有候选。
+        return 0.5f;
+    }
+    const int width = kcf.responseMap.cols;
+    const int height = kcf.responseMap.rows;
+    if (width <= 0 || height <= 0) {
+        return 0.5f;
+    }
+
+    // 响应图索引以检测窗口中心为零位移，按循环方式回绕。
+    const double cellX = (center.x - kcf.responseCenter.x)
+            * kcf.responseScaleX / kcf.cellSize;
+    const double cellY = (center.y - kcf.responseCenter.y)
+            * kcf.responseScaleY / kcf.cellSize;
+    if (std::fabs(cellX) > width * 0.5 + 0.5
+            || std::fabs(cellY) > height * 0.5 + 0.5) {
+        return 0.0f;
+    }
+    int indexX = cvRound(cellX) % width;
+    if (indexX < 0) {
+        indexX += width;
+    }
+    int indexY = cvRound(cellY) % height;
+    if (indexY < 0) {
+        indexY += height;
+    }
+    const float value = kcf.responseMap.at<float>(indexY, indexX);
+    const float relative = clamp01(value / kcf.responsePeak);
+    return clamp01(relative * kcf.confidence);
+}
+
+bool TargetTracker::templateScoresAt(const cv::Mat &gray,
+                                     const cv::Point2f &center,
+                                     float *currentScore,
+                                     float *anchorScore) const
+{
+    if (gray.empty() || m_currentTemplate.empty()
+            || m_anchorTemplate.empty()
+            || m_currentTemplate.size() != m_anchorTemplate.size()
+            || !currentScore || !anchorScore) {
+        return false;
+    }
+
+    const cv::Point2f patchCenter = center + m_templateOffsetFromCenter;
+    cv::Rect patchRect(
+                cvRound(patchCenter.x - m_currentTemplate.cols * 0.5f),
+                cvRound(patchCenter.y - m_currentTemplate.rows * 0.5f),
+                m_currentTemplate.cols, m_currentTemplate.rows);
+    patchRect = clampRectToImage(patchRect, gray.size());
+    if (patchRect.size() != m_currentTemplate.size()) {
+        return false; // 位置贴边导致模板截断，无法做等尺寸匹配。
+    }
+
+    const cv::Mat patch = gray(patchRect);
+    cv::Mat result;
+    cv::matchTemplate(patch, m_currentTemplate, result,
+                      cv::TM_SQDIFF_NORMED);
+    if (result.empty()) {
+        return false;
+    }
+    *currentScore = clamp01(
+                1.0f - static_cast<float>(result.at<float>(0, 0)));
+    *anchorScore = templateSimilarity(m_anchorTemplate, patch);
+    return true;
+}
+
+TargetTracker::MatchCandidate TargetTracker::makeKcfCandidate(
+        const cv::Mat &gray,
+        const KcfResult &kcfResult,
+        const cv::Point2f &predictionReference,
+        float searchRadius) const
+{
+    MatchCandidate candidate;
+    if (!kcfResult.valid) {
+        return candidate;
+    }
+
+    candidate.valid = true;
+    candidate.scale = 1.0f;
+    candidate.usedAnchor = true;
+    candidate.targetBox = targetBoxAt(kcfResult.center, m_targetSize);
+    candidate.kcfScore = kcfResult.confidence;
+    candidate.kcfAnchorConfidence = kcfResult.anchorConfidence;
+    candidate.peakToSecondPeakRatio = clamp01(
+                1.0f - kcfResult.confidence);
+    candidate.motionSupport = motionSupportAt(
+                kcfResult.center, m_targetSize);
+    candidate.motionEvidenceAvailable = m_hasMotionMask;
+
+    // KCF 位置同样用“当前模板 + 初始模板”做一次模板匹配，
+    // 与其他候选在同一套评分里比较。
+    if (!templateScoresAt(gray, kcfResult.center,
+                          &candidate.appearance,
+                          &candidate.anchorConfirmation)) {
+        candidate.appearance = kcfResult.confidence;
+        candidate.anchorConfirmation = kcfResult.confidence;
+    }
+
+    if (!m_anchorTemplate.empty() && !m_previousGray.empty()) {
+        const cv::Point2f patchCenter =
+                kcfResult.center + m_templateOffsetFromCenter;
+        const cv::Rect patchRect(
+                    cvRound(patchCenter.x
+                            - m_anchorTemplate.cols * 0.5f),
+                    cvRound(patchCenter.y
+                            - m_anchorTemplate.rows * 0.5f),
+                    m_anchorTemplate.cols,
+                    m_anchorTemplate.rows);
+        candidate.patchRect = clampRectToImage(
+                    patchRect, m_previousGray.size());
+    }
+
+    const cv::Point2f difference =
+            kcfResult.center - predictionReference;
+    const float normalizedError =
+            cv::norm(difference) / (searchRadius + kEpsilon);
+    candidate.predictionScore = clamp01(1.0f - normalizedError);
+    candidate.confidence = fusedCandidateConfidence(candidate);
+    return candidate;
 }
 
 void TargetTracker::updateCurrentTemplate(const cv::Mat &matchedPatch)
