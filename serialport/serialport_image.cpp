@@ -5,6 +5,11 @@
 #include <QThread>
 #include <QTimer>
 #include <QTimeZone>
+#include <QCoreApplication>
+#include <QFile>
+#include <QFileInfo>
+#include <QDir>
+#include <QUrl>
 #include "../utils/sendlatencyprobe.h"
 // ─────────────────────────────────────────────
 // ImageData
@@ -48,6 +53,18 @@ static quint64 readUint64LE(const quint8 *src)
     return value;
 }
 
+static QString protocolProfileLocalPath(const QString &profileLocation)
+{
+    const QString trimmed = profileLocation.trimmed();
+    if (trimmed.isEmpty())
+        return QString();
+
+    const QUrl url = QUrl::fromUserInput(trimmed);
+    if (url.isLocalFile())
+        return QDir::cleanPath(url.toLocalFile());
+    return QDir::cleanPath(trimmed);
+}
+
 uint16_t SerialPortImage::crc16_table[256] = {0};
 
 ImageData::ImageData(QObject *parent)
@@ -59,6 +76,20 @@ ImageData::ImageData(QObject *parent)
 void ImageData::openPort(const QString &portName, int baudRate) { emit requestOpenPort(portName, baudRate); }
 void ImageData::closePort()                                     { emit requestClosePort(); }
 void ImageData::scanPorts()                                     { emit requestScanPorts(); }
+void ImageData::loadProtocolProfile(const QString &profileLocation)
+{
+    const QString path = protocolProfileLocalPath(profileLocation);
+    if (path.isEmpty()) {
+        applyProtocolProfileResult(false, QString(),
+                                   QStringLiteral("未选择协议 JSON 文件"));
+        return;
+    }
+    emit requestLoadProtocolProfile(path);
+}
+void ImageData::restoreDefaultProtocolProfile()
+{
+    emit requestRestoreDefaultProtocolProfile();
+}
 // void ImageData::sendData(const QByteArray &data)                { emit requestSendData(data); }
 
 // ── 工作线程回推 ──
@@ -84,6 +115,18 @@ void ImageData::setPortOpen(bool open)
 }
 void ImageData::setPortList(const QStringList &ports) { if (m_availablePorts != ports) { m_availablePorts = ports; emit availablePortsChanged(); } }
 void ImageData::setError(const QString &msg) { if (m_errorString != msg) { m_errorString = msg; emit errorStringChanged(); } }
+
+void ImageData::applyProtocolProfileResult(bool success,
+                                           const QString &profileId,
+                                           const QString &errorMessage)
+{
+    if (success && m_protocolProfileId != profileId) {
+        m_protocolProfileId = profileId;
+        emit protocolProfileIdChanged();
+    }
+    emit protocolProfileLoadResult(success, success ? profileId : QString(),
+                                   success ? QString() : errorMessage);
+}
 
 void ImageData::beginAckCheck()
 {
@@ -436,6 +479,296 @@ void ImageData::updateFromFrame(const QByteArray &frame)
     // 本帧各字段已全部更新，通知消费者（数据保存等）按同一份解析结果取用
     emit frameParsed();
 }
+
+void ImageData::updateFromCanonicalFrame(const CanonicalSeekerFrame &frame)
+{
+    // Apply engineering values directly; do not quantize through the legacy wire format.
+    int selfCheck = 0;
+    static const char *selfCheckPaths[] = {
+        "status.selfCheck.overall",
+        "status.selfCheck.irVideo",
+        "status.selfCheck.tvVideo",
+        "status.selfCheck.externalComm",
+        "status.selfCheck.comm",
+        "status.selfCheck.servo"
+    };
+    for (int bit = 0; bit < 6; ++bit) {
+        if (frame.canonicalBoolean(QString::fromLatin1(selfCheckPaths[bit])))
+            selfCheck |= (1 << bit);
+    }
+    if (m_frameLength != frame.canonicalInteger(QStringLiteral("frame.length"))) {
+        m_frameLength = frame.canonicalInteger(QStringLiteral("frame.length"));
+        emit frameLengthChanged();
+    }
+    // 本槽是 m_bFrameSequence 的唯一写方（只在主线程执行），
+    // 因此“读-比较-写”不需要 CAS，逐个 relaxed 存取即可
+    const int bSeq = static_cast<int>(frame.canonicalInteger(QStringLiteral("frame.sequence")));
+    if (m_bFrameSequence.load(std::memory_order_relaxed) != bSeq) {
+        m_bFrameSequence.store(bSeq, std::memory_order_relaxed);
+        emit bFrameSequenceChanged();
+    }
+    if (m_aFrameSequenceReply != frame.canonicalInteger(QStringLiteral("command.ackSequence"))) {
+        m_aFrameSequenceReply = frame.canonicalInteger(QStringLiteral("command.ackSequence"));
+        emit aFrameSequenceReplyChanged();
+    }
+    // 点击发送后连续观察 20 个有效 B 帧，对 A 帧有效回告取并集。
+    // 这里不能以“标志发生跳变”为触发条件：设备连续回 0x00 时也必须消费帧计数，
+    // 否则检查窗口可能永远不结束。
+    if (m_ackCheckActive && m_ackCheckFramesRemaining > 0) {
+        if (frame.canonicalInteger(QStringLiteral("command.ackValid")) == 0xAA && m_aFrameValidFlag != 0xAA) {
+            m_aFrameValidFlag = 0xAA;
+            emit aFrameValidFlagChanged();
+        }
+        --m_ackCheckFramesRemaining;
+        if (m_ackCheckFramesRemaining == 0)
+            m_ackCheckActive = false;
+    }
+    if (m_seekerCtrlReply != frame.canonicalInteger(QStringLiteral("command.seekerReply"))) {
+        m_seekerCtrlReply = frame.canonicalInteger(QStringLiteral("command.seekerReply"));
+        emit seekerCtrlReplyChanged();
+    }
+    if (m_opticalParamReply != frame.canonicalInteger(QStringLiteral("command.opticalReply"))) {
+        m_opticalParamReply = frame.canonicalInteger(QStringLiteral("command.opticalReply"));
+        emit opticalParamReplyChanged();
+    }
+    if (m_currentWorkChannel != frame.canonicalInteger(QStringLiteral("status.workChannel"))) {
+        m_currentWorkChannel = frame.canonicalInteger(QStringLiteral("status.workChannel"));
+        emit currentWorkChannelChanged();
+    }
+    if (m_selfCheckFlag != selfCheck) {
+        m_selfCheckFlag = selfCheck;
+        m_selfCheckFlag1 = convertAndGetBit(m_selfCheckFlag, 0,0);
+        m_selfCheckFlag2 = convertAndGetBit(m_selfCheckFlag, 1,1);
+        m_selfCheckFlag3 = convertAndGetBit(m_selfCheckFlag, 2,2);
+        m_selfCheckFlag4 = convertAndGetBit(m_selfCheckFlag, 3,3);
+        m_selfCheckFlag5 = convertAndGetBit(m_selfCheckFlag, 4,4);
+        m_selfCheckFlag6 = convertAndGetBit(m_selfCheckFlag, 5,5);
+        emit selfCheckFlagChanged();
+        emit selfCheckFlag1Changed();
+        emit selfCheckFlag2Changed();
+        emit selfCheckFlag3Changed();
+        emit selfCheckFlag4Changed();
+        emit selfCheckFlag5Changed();
+        emit selfCheckFlag6Changed();
+    }
+
+    auto pitch_los_ang_vel = static_cast<float>(frame.canonicalNumber(QStringLiteral("measurement.losElevationRateDegPerSec")));
+    if (m_pitchLosAngVel != pitch_los_ang_vel) {
+        m_pitchLosAngVel = pitch_los_ang_vel;
+        emit pitchLosAngVelChanged();
+    }
+    auto yaw_los_ang_vel = static_cast<float>(frame.canonicalNumber(QStringLiteral("measurement.losAzimuthRateDegPerSec")));
+    if (m_yawLosAngVel != yaw_los_ang_vel) {
+        m_yawLosAngVel = yaw_los_ang_vel;
+        emit yawLosAngVelChanged();
+    }
+
+    if (m_targetBackgroundType != frame.canonicalInteger(QStringLiteral("status.targetBackgroundRaw"))) {
+        m_targetBackgroundType = frame.canonicalInteger(QStringLiteral("status.targetBackgroundRaw"));
+        m_targetBackgroundType1=convertAndGetBit(m_targetBackgroundType, 0,2);
+        m_targetBackgroundType2=convertAndGetBit(m_targetBackgroundType, 3,3);
+        m_targetBackgroundType3=convertAndGetBit(m_targetBackgroundType, 4,4);
+        m_targetBackgroundType4=convertAndGetBit(m_targetBackgroundType, 5,7);
+        emit targetBackgroundTypeChanged();
+        emit targetBackgroundType1Changed();
+        emit targetBackgroundType2Changed();
+        emit targetBackgroundType3Changed();
+        emit targetBackgroundType4Changed();
+    }
+    if (m_opticalWorkState != frame.canonicalInteger(QStringLiteral("status.opticalWorkState"))) {
+        m_opticalWorkState = frame.canonicalInteger(QStringLiteral("status.opticalWorkState"));
+        emit opticalWorkStateChanged();
+    }
+    auto pitch_frame_angle = static_cast<float>(frame.canonicalNumber(QStringLiteral("measurement.frameElevationDeg")));
+    if (m_pitchFrameAngle != pitch_frame_angle) {
+        m_pitchFrameAngle = pitch_frame_angle;
+        emit pitchFrameAngleChanged();
+    }
+    auto yaw_frame_angle = static_cast<float>(frame.canonicalNumber(QStringLiteral("measurement.frameAzimuthDeg")));
+    if (m_yawFrameAngle != yaw_frame_angle) {
+        m_yawFrameAngle = yaw_frame_angle;
+        emit yawFrameAngleChanged();
+    }
+
+    if (m_correctionCmdStatus != frame.canonicalInteger(QStringLiteral("status.correctionCommand"))) {
+        m_correctionCmdStatus = frame.canonicalInteger(QStringLiteral("status.correctionCommand"));
+        emit correctionCmdStatusChanged();
+    }
+    if (m_correctionCmdCount != frame.canonicalInteger(QStringLiteral("status.correctionCount"))) {
+        m_correctionCmdCount = frame.canonicalInteger(QStringLiteral("status.correctionCount"));
+        emit correctionCmdCountChanged();
+    }
+
+    auto pitch_gyro = static_cast<float>(frame.canonicalNumber(QStringLiteral("measurement.gyroElevationOutputDegPerSec")));
+    if (m_pitchGyro != pitch_gyro) {
+        m_pitchGyro = pitch_gyro;
+        emit pitchGyroChanged();
+    }
+    auto yaw_gyro = static_cast<float>(frame.canonicalNumber(QStringLiteral("measurement.gyroAzimuthOutputDegPerSec")));
+    if (m_yawGyro != yaw_gyro) {
+        m_yawGyro = yaw_gyro;
+        emit yawGyroChanged();
+    }
+
+    if (m_trackingState != frame.canonicalInteger(QStringLiteral("tracking.stateCode"))) {
+        m_trackingState = frame.canonicalInteger(QStringLiteral("tracking.stateCode"));
+        emit trackingStateChanged();
+    }
+    if (m_trackerState != frame.canonicalInteger(QStringLiteral("tracking.trackerCode"))) {
+        m_trackerState = frame.canonicalInteger(QStringLiteral("tracking.trackerCode"));
+        emit trackerStateChanged();
+    }
+
+    // 字节34-41：导引头返回时间戳的毫秒部分(8字节小端)；字节42-43：微秒部分(0~999)
+    const qint64 msTime = frame.canonicalInteger(QStringLiteral("time.deviceUtcMs"));
+    const int usTime = static_cast<int>(frame.canonicalInteger(QStringLiteral("time.deviceSubMillisecondUs")));
+    const qint64 timeStampUs = msTime * 1000LL + usTime;
+    if (m_msTime != msTime) {
+        m_msTime = msTime;
+        emit msTimeChanged();
+    }
+    if (m_usTime != usTime) {
+        m_usTime = usTime;
+        emit usTimeChanged();
+    }
+    if (m_timeStampUs != timeStampUs) {
+        m_timeStampUs = timeStampUs;
+        emit timeStampUsChanged();
+    }
+
+    // 仅在连续两组非零返回时标之间计算时标精度。
+    // 协议标称帧周期为20000us，因此精度 = 相邻时标差(us) - 20000us。
+    bool accuracyValid = false;
+    qint64 accuracyUs = 0;
+    if (msTime > 0) {
+        if (m_previousValidTimeStampUs > 0) {
+            accuracyUs = timeStampUs - m_previousValidTimeStampUs - 20000;
+            accuracyValid = true;
+        }
+        m_previousValidTimeStampUs = timeStampUs;
+    } else {
+        // 未时间同步或返回时标为0时，不能跨过该帧继续计算。
+        m_previousValidTimeStampUs = 0;
+    }
+    if (m_timeScaleAccuracyUs != accuracyUs) {
+        m_timeScaleAccuracyUs = accuracyUs;
+        emit timeScaleAccuracyUsChanged();
+    }
+    if (m_timeScaleAccuracyValid != accuracyValid) {
+        m_timeScaleAccuracyValid = accuracyValid;
+        emit timeScaleAccuracyValidChanged();
+    }
+
+    // 把返回时间戳换算成时分秒保存：
+    // 时间戳按 UTC 毫秒解释(与发送侧同一基准)，再折算成北京时间(UTC+8)的“时:分:秒.毫秒微秒”
+    if (msTime > 0) {
+        const QDateTime recvUtc = QDateTime::fromMSecsSinceEpoch(msTime, Qt::UTC);
+        // 用固定偏移时区做UTC→北京时间换算，避免Qt5.12在Windows上访问时区库出问题
+        const QDateTime recvBj = recvUtc.toTimeZone(QTimeZone(8 * 3600));
+        if (m_recvDateTime != recvUtc) {
+            m_recvDateTime = recvUtc;
+            emit recvDateTimeChanged();
+        }
+        //秒的小数部分：毫秒(3位) + 微秒(3位)，合计微秒精度，例如 2026-09-24 11:01:57.054321
+        const QString recvText = recvBj.toString("HH:mm:ss.zzz")
+                               + QString("%1").arg(usTime, 3, 10, QLatin1Char('0'));
+        if (m_recvTimeText != recvText) {
+            m_recvTimeText = recvText;
+            emit recvTimeTextChanged();
+        }
+    }
+
+    if (m_azimuthDeviationPixel != frame.canonicalInteger(QStringLiteral("measurement.deviationAzimuthPx"))) {
+        m_azimuthDeviationPixel = frame.canonicalInteger(QStringLiteral("measurement.deviationAzimuthPx"));
+        emit azimuthDeviationPixelChanged();
+    }
+    if (m_pitchDeviationPixel != frame.canonicalInteger(QStringLiteral("measurement.deviationElevationPx"))) {
+        m_pitchDeviationPixel = frame.canonicalInteger(QStringLiteral("measurement.deviationElevationPx"));
+        emit pitchDeviationPixelChanged();
+    }
+
+    auto azimuth_gyro_output = static_cast<float>(frame.canonicalNumber(QStringLiteral("measurement.azimuthGyroOutputDegPerSec")));
+    if (m_azimuthGyroOutput != azimuth_gyro_output) {
+        m_azimuthGyroOutput = azimuth_gyro_output;
+        emit azimuthGyroOutputChanged();
+    }
+    auto pitch_gyro_output = static_cast<float>(frame.canonicalNumber(QStringLiteral("measurement.elevationGyroOutputDegPerSec")));
+    if (m_pitchGyroOutput != pitch_gyro_output) {
+        m_pitchGyroOutput = pitch_gyro_output;
+        emit pitchGyroOutputChanged();
+    }
+
+    auto azimuth_master_cmd = static_cast<float>(frame.canonicalNumber(QStringLiteral("control.azimuthMaster")));
+    if (m_azimuthMasterCmd != azimuth_master_cmd) {
+        m_azimuthMasterCmd = azimuth_master_cmd;
+        emit azimuthMasterCmdChanged();
+    }
+    auto pitch_master_cmd = static_cast<float>(frame.canonicalNumber(QStringLiteral("control.elevationMaster")));
+    if (m_pitchMasterCmd != pitch_master_cmd) {
+        m_pitchMasterCmd = pitch_master_cmd;
+        emit pitchMasterCmdChanged();
+    }
+
+    if (m_platformSelfCheck != frame.canonicalInteger(QStringLiteral("status.platformSelfCheck"))) {
+        m_platformSelfCheck = frame.canonicalInteger(QStringLiteral("status.platformSelfCheck"));
+        emit platformSelfCheckChanged();
+    }
+    if (m_servoRunningTime != frame.canonicalInteger(QStringLiteral("status.servoRunningTime"))) {
+        m_servoRunningTime = frame.canonicalInteger(QStringLiteral("status.servoRunningTime"));
+        emit servoRunningTimeChanged();
+    }
+    if (m_servoStep != frame.canonicalInteger(QStringLiteral("status.servoStep"))) {
+        m_servoStep = frame.canonicalInteger(QStringLiteral("status.servoStep"));
+        emit servoStepChanged();
+    }
+
+    //auto infrared_frame_num = static_cast<int>(frame.canonicalInteger(QStringLiteral("video.infraredFrame")));
+    if (m_infraredFrameNum != frame.canonicalInteger(QStringLiteral("video.infraredFrame"))) {
+        m_infraredFrameNum = frame.canonicalInteger(QStringLiteral("video.infraredFrame"));
+        emit infraredFrameNumChanged();
+    }
+
+    //加入温度检查
+    if (m_temperture != frame.canonicalInteger(QStringLiteral("status.temperature"))) {
+        m_temperture = frame.canonicalInteger(QStringLiteral("status.temperature"));
+        emit tempertureChanged();
+    }
+
+    if (m_cbhTv4405 != frame.canonicalInteger(QStringLiteral("video.tvFrame"))) {
+        m_cbhTv4405 = frame.canonicalInteger(QStringLiteral("video.tvFrame"));
+        emit cbhTv4405Changed();
+    }
+    if (m_infraredFrameRate != frame.canonicalInteger(QStringLiteral("video.infraredFrameRateHz"))) {
+        m_infraredFrameRate = frame.canonicalInteger(QStringLiteral("video.infraredFrameRateHz"));
+        emit infraredFrameRateChanged();
+    }
+    if (m_tvFrameRate != frame.canonicalInteger(QStringLiteral("video.tvFrameRateHz"))) {
+        m_tvFrameRate = frame.canonicalInteger(QStringLiteral("video.tvFrameRateHz"));
+        emit tvFrameRateChanged();
+    }
+
+    if (m_gateSize != frame.canonicalInteger(QStringLiteral("tracking.gateSize"))) {
+        m_gateSize = frame.canonicalInteger(QStringLiteral("tracking.gateSize"));
+        emit gateSizeChanged();
+    }
+
+    if (m_softwareVersion1 != frame.canonicalInteger(QStringLiteral("version.item1"))) {
+        m_softwareVersion1 = frame.canonicalInteger(QStringLiteral("version.item1"));
+        emit softwareVersion1Changed();
+    }
+    if (m_softwareVersion2 != frame.canonicalInteger(QStringLiteral("version.item2"))) {
+        m_softwareVersion2 = frame.canonicalInteger(QStringLiteral("version.item2"));
+        emit softwareVersion2Changed();
+    }
+    if (m_softwareVersion3 != frame.canonicalInteger(QStringLiteral("version.item3"))) {
+        m_softwareVersion3 = frame.canonicalInteger(QStringLiteral("version.item3"));
+        emit softwareVersion3Changed();
+    }
+
+    // 本帧各字段已全部更新，通知消费者（数据保存等）按同一份解析结果取用
+    emit frameParsed();
+}
+
 int ImageData::getBitsFromQint8(qint8 value, int startBit, int endBit)
 {
     // 检查位索引范围（0~7）
@@ -476,168 +809,100 @@ void ImageSendData::sendTimeSyncFrame()
     m_timeSync = 0;                 //发完立即复位，避免后续人工发送的帧都带时间同步标志
 }
 
-void ImageSendData::buildFrame() 
+ProtocolCommandRequest ImageSendData::makeControlRequest(
+        bool deviationFrame,
+        int correctionFrameNum,
+        int correctedYawPixel,
+        int correctedPitchPixel) const
+{
+    ProtocolCommandRequest request;
+    request.specName = QStringLiteral("image.control");
+    QVariantMap &values = request.values;
+    values.insert(QStringLiteral("aFrameSequence"), m_aFrameSequence);
+    values.insert(QStringLiteral("seekerCtrlWord"),
+                  deviationFrame ? 0 : m_seekerCtrlWord);
+    values.insert(QStringLiteral("opticalParamCtrl"),
+                  deviationFrame ? 0 : m_opticalParamCtrl);
+    values.insert(QStringLiteral("templateIndex"), m_templateIndex);
+    values.insert(QStringLiteral("targetBackgroundType"),
+                  (m_targetBackgroundType4 << 5)
+                  | (m_targetBackgroundType3 << 4)
+                  | (m_targetBackgroundType2 << 3)
+                  | m_targetBackgroundType1);
+    values.insert(QStringLiteral("missileTargetDistance"),
+                  m_missileTargetDistance);
+    values.insert(QStringLiteral("missileSpeed"), m_missileSpeed);
+    values.insert(QStringLiteral("bodyPitchAngle"), m_bodyPitchAngle);
+    values.insert(QStringLiteral("bodyYawAngle"), m_bodyYawAngle);
+    values.insert(QStringLiteral("bodyRollAngle"), m_bodyRollAngle);
+    values.insert(QStringLiteral("bodyPitchRate"), m_bodyPitchRate);
+    values.insert(QStringLiteral("bodyYawRate"), m_bodyYawRate);
+    values.insert(QStringLiteral("bodyRollRate"), m_bodyRollRate);
+    values.insert(QStringLiteral("bodyVelX"), m_bodyVelX);
+    values.insert(QStringLiteral("bodyVelY"), m_bodyVelY);
+    values.insert(QStringLiteral("bodyVelZ"), m_bodyVelZ);
+    values.insert(QStringLiteral("bodyPosX"), m_bodyPosX);
+    values.insert(QStringLiteral("bodyPosY"), m_bodyPosY);
+    values.insert(QStringLiteral("bodyPosZ"), m_bodyPosZ);
+    values.insert(QStringLiteral("pitchGimbalPreset"), m_pitchGimbalPreset);
+    values.insert(QStringLiteral("yawGimbalPreset"), m_yawGimbalPreset);
+    values.insert(QStringLiteral("irIntegrationTime"), m_irIntegrationTime);
+    values.insert(QStringLiteral("trackingCorrectionCmd"),
+                  deviationFrame ? 1 : m_trackingCorrectionCmd);
+    const quint32 correctionFrame = static_cast<quint32>(
+                deviationFrame ? correctionFrameNum : m_correctionFrameNum);
+    values.insert(QStringLiteral("correctionFrameNumLow"),
+                  correctionFrame & 0xFF);
+    values.insert(QStringLiteral("correctionFrameNumMid"),
+                  (correctionFrame >> 8) & 0xFF);
+    values.insert(QStringLiteral("correctionFrameNumHigh"),
+                  (correctionFrame >> 16) & 0xFF);
+    values.insert(QStringLiteral("correctedPitchPos"),
+                  deviationFrame ? correctedPitchPixel : m_correctedPitchPos);
+    values.insert(QStringLiteral("correctedYawPos"),
+                  deviationFrame ? correctedYawPixel : m_correctedYawPos);
+    values.insert(QStringLiteral("searchPitchRate"), m_searchPitchRate);
+    values.insert(QStringLiteral("searchYawRate"), m_searchYawRate);
+    values.insert(QStringLiteral("gateSize"), m_gateSize);
+    values.insert(QStringLiteral("captureRefImgCmd"), m_captureRefImgCmd);
+    values.insert(QStringLiteral("timeSync"), m_timeSync ? 1 : 0);
+    if (m_timeSync)
+        values.insert(QStringLiteral("deviceTimeMs"),
+                      static_cast<qulonglong>(beijingNowUtcMs()));
+    values.insert(QStringLiteral("targetAltitude"), m_targetAltitude);
+    values.insert(QStringLiteral("aircraftPitch"), m_aircraftPitch);
+    values.insert(QStringLiteral("aircraftYaw"), m_aircraftYaw);
+    values.insert(QStringLiteral("aircraftRoll"), m_aircraftRoll);
+    values.insert(QStringLiteral("focalLength"), m_focalLength);
+    values.insert(QStringLiteral("podPitchAngle"), m_podPitchAngle);
+    values.insert(QStringLiteral("podYawAngle"), m_podYawAngle);
+    values.insert(QStringLiteral("satelliteMapScale"), m_satelliteMapScale);
+    values.insert(QStringLiteral("podType"), m_podType);
+    values.insert(QStringLiteral("targetLongitude"),
+                  static_cast<qint32>(m_targetLongitude));
+    values.insert(QStringLiteral("targetLatitude"),
+                  static_cast<qint32>(m_targetLatitude));
+    values.insert(QStringLiteral("aircraftLongitude"),
+                  static_cast<qint32>(m_aircraftLongitude));
+    values.insert(QStringLiteral("aircraftLatitude"),
+                  static_cast<qint32>(m_aircraftLatitude));
+    values.insert(QStringLiteral("aircraftAltitude"), m_aircraftAltitude);
+    values.insert(QStringLiteral("pixelSize"), m_pixelSize);
+    return request;
+}
+
+void ImageSendData::buildFrame()
 {
     // 发送延迟探针：只统计人工点击发送按钮。
-    // 时间同步帧由 10 分钟定时器触发（m_timeSync != 0），不是人工操作，不打点。
     if (!m_timeSync) SendLat::markClick(SendLat::Image);
-
-    image_send_frame frame = {};
-
-    frame.frame_header1 = 0x77;
-    frame.frame_header2 = 0xAA;
-    frame.frame_length = static_cast<quint8>(m_frameLength);
-    frame.a_frame_sequence = static_cast<quint16>(m_aFrameSequence);
-    frame.seeker_ctrl_word = static_cast<quint8>(m_seekerCtrlWord);
-    frame.optical_param_ctrl = static_cast<quint8>(m_opticalParamCtrl);
-    frame.template_index = static_cast<quint8>(m_templateIndex);
-    // frame.target_background_type = static_cast<quint8>(m_targetBackgroundType);
-    // 后面不发送信息可以置0
-    frame.target_background_type = static_cast<quint8>(
-        (m_targetBackgroundType4 << 5) | (m_targetBackgroundType3 << 4) |
-        (m_targetBackgroundType2 << 3) | m_targetBackgroundType1);
-    frame.missile_target_distance = static_cast<quint16>(m_missileTargetDistance);
-    frame.missile_speed = static_cast<quint16>(toRawValue_a(m_missileSpeed));
-    frame.body_pitch_angle = static_cast<qint16>(toRawValue_b(m_bodyPitchAngle));
-    frame.body_yaw_angle = static_cast<qint16>(toRawValue_b(m_bodyYawAngle));
-    frame.body_roll_angle = static_cast<qint16>(toRawValue_b(m_bodyRollAngle));
-    frame.body_pitch_rate = static_cast<qint16>(toRawValue_b(m_bodyPitchRate));
-    frame.body_yaw_rate = static_cast<qint16>(toRawValue_b(m_bodyYawRate));
-    frame.body_roll_rate = static_cast<qint16>(toRawValue_b(m_bodyRollRate));
-    frame.body_vel_x = static_cast<qint16>(toRawValue_a(m_bodyVelX));
-    frame.body_vel_y = static_cast<qint16>(toRawValue_a(m_bodyVelY));
-    frame.body_vel_z = static_cast<qint16>(toRawValue_a(m_bodyVelZ));
-    frame.body_pos_x = static_cast<qint16>(m_bodyPosX);
-    frame.body_pos_y = static_cast<qint16>(m_bodyPosY);
-    frame.body_pos_z = static_cast<qint16>(m_bodyPosZ);
-    frame.pitch_gimbal_preset = static_cast<qint16>(toRawValue_c(m_pitchGimbalPreset));
-    frame.yaw_gimbal_preset = static_cast<qint16>(toRawValue_c(m_yawGimbalPreset));
-    frame.ir_integration_time = static_cast<quint8>(toRawValue_a(m_irIntegrationTime));
-    memset(frame.reserved1, 0, sizeof(frame.reserved1));
-    frame.tracking_correction_cmd = static_cast<quint8>(m_trackingCorrectionCmd);
-    frame.correction_frame_num[0] = static_cast<quint8>(m_correctionFrameNum & 0xFF);
-    frame.correction_frame_num[1] = static_cast<quint8>((m_correctionFrameNum >> 8) & 0xFF);
-    frame.correction_frame_num[2] = static_cast<quint8>((m_correctionFrameNum >> 16) & 0xFF);
-    frame.corrected_pitch_pos = static_cast<quint16>(m_correctedPitchPos);
-    frame.corrected_yaw_pos = static_cast<quint16>(m_correctedYawPos);
-    frame.search_pitch_rate = static_cast<qint16>(toRawValue_b(m_searchPitchRate));
-    frame.search_yaw_rate = static_cast<qint16>(toRawValue_b(m_searchYawRate));
-    frame.reserved2 = 0;    //可以不改这个是为了测指标用。改成了红外待机指令，模拟红外故障
-    frame.gate_size = static_cast<quint8>(m_gateSize);
-    // frame.osd_switch = static_cast<quint8>(m_osdSwitch);
-    frame.capture_ref_img_cmd = static_cast<quint8>(m_captureRefImgCmd);
-    //加时间同步信号与具体时间：
-    //字节61：时间同步信号，只发送一拍即可；字节62-69：北京时间换算成 UTC 的毫秒时间戳(8字节小端)
-    frame.timeSync_sig = static_cast<qint8>(m_timeSync);
-    //加入判断：如果时间同步信号为真，则进行Unix毫秒计算并填入，否则该位填0
-    if(m_timeSync)
-    {
-        writeUint64LE(frame.time, beijingNowUtcMs());
-    }else{
-        memset(frame.time, 0, sizeof(frame.time));
-    }
-    
-    memset(frame.reserved3, 0, sizeof(frame.reserved3));
-    frame.target_altitude = static_cast<qint16>(m_targetAltitude);
-    frame.aircraft_pitch = static_cast<qint16>(toRawValue_b(m_aircraftPitch));
-    frame.aircraft_yaw = static_cast<qint16>(toRawValue_b(m_aircraftYaw));
-    frame.aircraft_roll = static_cast<qint16>(toRawValue_b(m_aircraftRoll));
-    frame.focal_length = static_cast<quint16>(m_focalLength);
-    frame.pod_pitch_angle = static_cast<qint16>(toRawValue_b(m_podPitchAngle));
-    //预留位置
-    frame.pod_yaw_angle = static_cast<qint16>(toRawValue_b(m_podYawAngle));
-    memset(frame.reserved4, 0, sizeof(frame.reserved4));
-    frame.satellite_map_scale = static_cast<quint8>(toRawValue_a(m_satelliteMapScale));
-    frame.pod_type = static_cast<quint8>(m_podType);
-    frame.target_longitude = static_cast<qint32>(m_targetLongitude);
-    frame.target_latitude = static_cast<qint32>(m_targetLatitude);
-    frame.aircraft_longitude = static_cast<qint32>(m_aircraftLongitude);
-    frame.aircraft_latitude = static_cast<qint32>(m_aircraftLatitude);
-    frame.aircraft_altitude = static_cast<qint16>(m_aircraftAltitude);
-    frame.pixel_size = static_cast<quint8>(m_pixelSize);
-    // uint16_t crc = SerialPortImage::crc16_ccitt_fast(
-    //     reinterpret_cast<const uint8_t*>(&frame), sizeof(frame) - sizeof(uint16_t));
-    // frame.crc16 = crc;
-    //将校验位计算移到工作线程
-    emit requestSendData(frame);
-    //将导引头控制字恢复零值
+    emit requestSendCommand(makeControlRequest(false, 0, 0, 0));
     m_seekerCtrlWord = 0;
     emit seekerCtrlWordChanged();
 }
 
-void ImageSendData::buildDeviation(int num ,int x ,int y)
+void ImageSendData::buildDeviation(int num, int x, int y)
 {
-    image_send_frame frame = {};
-
-    frame.frame_header1 = 0x77;
-    frame.frame_header2 = 0xAA;
-    frame.frame_length = static_cast<quint8>(m_frameLength);
-    frame.a_frame_sequence = static_cast<quint16>(m_aFrameSequence);
-    frame.seeker_ctrl_word = static_cast<quint8>(m_seekerCtrlWord);
-    frame.optical_param_ctrl = static_cast<quint8>(m_opticalParamCtrl);
-    frame.template_index = static_cast<quint8>(m_templateIndex);
-    // frame.target_background_type = static_cast<quint8>(m_targetBackgroundType);
-    // 后面不发送信息可以置0
-    frame.target_background_type = static_cast<quint8>(
-        (m_targetBackgroundType4 << 5) | (m_targetBackgroundType3 << 4) |
-        (m_targetBackgroundType2 << 3) | m_targetBackgroundType1);
-    frame.missile_target_distance = static_cast<quint16>(m_missileTargetDistance);
-    frame.missile_speed = static_cast<quint16>(toRawValue_a(m_missileSpeed));
-    frame.body_pitch_angle = static_cast<qint16>(toRawValue_b(m_bodyPitchAngle));
-    frame.body_yaw_angle = static_cast<qint16>(toRawValue_b(m_bodyYawAngle));
-    frame.body_roll_angle = static_cast<qint16>(toRawValue_b(m_bodyRollAngle));
-    frame.body_pitch_rate = static_cast<qint16>(toRawValue_b(m_bodyPitchRate));
-    frame.body_yaw_rate = static_cast<qint16>(toRawValue_b(m_bodyYawRate));
-    frame.body_roll_rate = static_cast<qint16>(toRawValue_b(m_bodyRollRate));
-    frame.body_vel_x = static_cast<qint16>(toRawValue_a(m_bodyVelX));
-    frame.body_vel_y = static_cast<qint16>(toRawValue_a(m_bodyVelY));
-    frame.body_vel_z = static_cast<qint16>(toRawValue_a(m_bodyVelZ));
-    frame.body_pos_x = static_cast<qint16>(m_bodyPosX);
-    frame.body_pos_y = static_cast<qint16>(m_bodyPosY);
-    frame.body_pos_z = static_cast<qint16>(m_bodyPosZ);
-    frame.pitch_gimbal_preset = static_cast<qint16>(toRawValue_c(m_pitchGimbalPreset));
-    frame.yaw_gimbal_preset = static_cast<qint16>(toRawValue_c(m_yawGimbalPreset));
-    frame.ir_integration_time = static_cast<quint8>(toRawValue_a(m_irIntegrationTime));
-    memset(frame.reserved1, 0, sizeof(frame.reserved1));
-    frame.tracking_correction_cmd = 1;  //修正帧序号置1 ,只发送一拍
-    frame.correction_frame_num[0] = static_cast<quint8>(num & 0xFF);
-    frame.correction_frame_num[1] = static_cast<quint8>((num >> 8) & 0xFF);
-    frame.correction_frame_num[2] = static_cast<quint8>((num >> 16) & 0xFF);
-    frame.corrected_pitch_pos = static_cast<quint16>(y);
-    frame.corrected_yaw_pos = static_cast<quint16>(x); 
-    frame.search_pitch_rate = static_cast<qint16>(toRawValue_b(m_searchPitchRate));
-    frame.search_yaw_rate = static_cast<qint16>(toRawValue_b(m_searchYawRate));
-    frame.reserved2 = 0;
-    frame.gate_size = static_cast<quint8>(m_gateSize);
-    // frame.osd_switch = static_cast<quint8>(m_osdSwitch);
-    frame.capture_ref_img_cmd = static_cast<quint8>(m_captureRefImgCmd);
-    //偏差像素帧与普通发送帧结构一致，同样填入时间同步信号与 UTC 毫秒时间戳
-    frame.timeSync_sig = static_cast<qint8>(m_timeSync);
-    if(m_timeSync)
-    {
-        writeUint64LE(frame.time, beijingNowUtcMs());
-    }else{
-        memset(frame.time, 0, sizeof(frame.time));
-    }
-    memset(frame.reserved3, 0, sizeof(frame.reserved3));
-    frame.target_altitude = static_cast<qint16>(m_targetAltitude);
-    frame.aircraft_pitch = static_cast<qint16>(toRawValue_b(m_aircraftPitch));
-    frame.aircraft_yaw = static_cast<qint16>(toRawValue_b(m_aircraftYaw));
-    frame.aircraft_roll = static_cast<qint16>(toRawValue_b(m_aircraftRoll));
-    frame.focal_length = static_cast<quint16>(m_focalLength);
-    frame.pod_pitch_angle = static_cast<qint16>(toRawValue_b(m_podPitchAngle));
-    //预留位置
-    frame.pod_yaw_angle = static_cast<qint16>(toRawValue_b(m_podYawAngle));
-    memset(frame.reserved4, 0, sizeof(frame.reserved4));
-    frame.satellite_map_scale = static_cast<quint8>(toRawValue_a(m_satelliteMapScale));
-    frame.pod_type = static_cast<quint8>(m_podType);
-    frame.target_longitude = static_cast<qint32>(m_targetLongitude);
-    frame.target_latitude = static_cast<qint32>(m_targetLatitude);
-    frame.aircraft_longitude = static_cast<qint32>(m_aircraftLongitude);
-    frame.aircraft_latitude = static_cast<qint32>(m_aircraftLatitude);
-    frame.aircraft_altitude = static_cast<qint16>(m_aircraftAltitude);
-    frame.pixel_size = static_cast<quint8>(m_pixelSize);
-    emit requestSendData(frame);
+    emit requestSendCommand(makeControlRequest(true, num, x, y));
 }
 
 
@@ -652,11 +917,130 @@ SerialPortImage::SerialPortImage(QObject *parent)
     //, m_circularbuf(200)
 {
     init_crc16_table();
+    loadDefaultCommandProtocolProfile();
     m_frameWatchTimer = new QTimer(this);
     m_frameWatchTimer->setInterval(Image_FramePollMs);
     m_frameWatchTimer->setTimerType(Qt::CoarseTimer);
     connect(m_frameWatchTimer, &QTimer::timeout,
             this, &SerialPortImage::checkImageFrameAlive);
+}
+
+bool SerialPortImage::loadDefaultCommandProtocolProfile()
+{
+    const QString profilePath = defaultProtocolProfileLocation();
+    ProtocolProfile candidate;
+    QString error;
+    bool loaded = ProtocolProfile::loadFromFile(
+                protocolProfileLocalPath(profilePath), &candidate, &error);
+    loaded = loaded && candidate.source == QStringLiteral("image")
+            && candidate.findCommand(QStringLiteral("image.control"));
+    if (!loaded) {
+        qWarning() << "[protocol-default] Invalid external profile, using embedded default:"
+                   << profilePath << error;
+        loaded = ProtocolProfile::loadFromFile(
+                    QStringLiteral(":/protocols/legacy_image_v1.json"),
+                    &candidate, &error);
+    }
+    if (!loaded) {
+        m_defaultCommandProtocolProfile = ProtocolProfile();
+        m_protocolProfile = ProtocolProfile();
+        m_protocolEncoder.setProfile(m_protocolProfile);
+        m_protocolDecoder.clearProfile();
+        m_protocolReceiveEnabled = false;
+        emit protocolDiagnostic(
+                    QStringLiteral("默认发送协议加载失败，图像接收保持内置解析器: ")
+                    + error);
+        qWarning() << "[protocol-image-default]" << error;
+        return false;
+    }
+
+    // 默认 JSON 仅用于维持原有命令编码；接收链路保持内置解析器。
+    m_defaultCommandProtocolProfile = candidate;
+    m_protocolProfile = candidate;
+    m_protocolEncoder.setProfile(m_protocolProfile);
+    m_protocolDecoder.clearProfile();
+    m_protocolReceiveEnabled = false;
+    qInfo() << "[protocol-image-default] command profile" << candidate.id
+            << "from" << profilePath << "; receive uses legacy parser";
+    return true;
+}
+
+QString SerialPortImage::defaultProtocolProfileLocation() const
+{
+    QString profilePath =
+            QString::fromLocal8Bit(qgetenv("KYLIN_IMAGE_PROTOCOL_PROFILE")).trimmed();
+    if (profilePath.isEmpty()) {
+        const QString deployedProfile = QCoreApplication::applicationDirPath()
+                + QStringLiteral("/protocols/legacy_image_v1.json");
+        profilePath = QFileInfo::exists(deployedProfile)
+                ? deployedProfile
+                : QStringLiteral(":/protocols/legacy_image_v1.json");
+    }
+    return profilePath;
+}
+
+bool SerialPortImage::applyProtocolProfile(const QString &profileLocation,
+                                           QString *profileId,
+                                           QString *error)
+{
+    ProtocolProfile candidate;
+    QString loadError;
+    if (!ProtocolProfile::loadFromFile(
+                protocolProfileLocalPath(profileLocation), &candidate, &loadError)) {
+        if (error)
+            *error = loadError;
+        return false;
+    }
+
+    if (candidate.source != QStringLiteral("image")
+            || !candidate.findCommand(QStringLiteral("image.control"))) {
+        if (error)
+            *error = QStringLiteral("Expected source=image and command image.control");
+        return false;
+    }
+
+    if (timer)
+        timer->stop();
+    m_protocolProfile = candidate;
+    m_protocolDecoder.setProfile(m_protocolProfile);
+    m_protocolEncoder.setProfile(m_protocolProfile);
+    m_protocolReceiveEnabled = true;
+    m_rxBuffer.clear();
+    if (profileId)
+        *profileId = m_protocolProfile.id;
+    if (error)
+        error->clear();
+    return true;
+}
+
+void SerialPortImage::onLoadProtocolProfile(const QString &profileLocation)
+{
+    QString profileId;
+    QString error;
+    const bool success =
+            applyProtocolProfile(profileLocation, &profileId, &error);
+    if (success) {
+        emit protocolDiagnostic(
+                    QStringLiteral("图像协议已切换为 %1").arg(profileId));
+    } else {
+        emit protocolDiagnostic(
+                    QStringLiteral("图像协议 JSON 加载失败，保留原协议: ") + error);
+    }
+    emit protocolProfileLoadFinished(success, success ? profileId : QString(),
+                                     success ? QString() : error);
+}
+
+void SerialPortImage::onRestoreDefaultProtocolProfile()
+{
+    if (timer)
+        timer->stop();
+    m_protocolProfile = m_defaultCommandProtocolProfile;
+    m_protocolEncoder.setProfile(m_protocolProfile);
+    m_protocolDecoder.clearProfile();
+    m_protocolReceiveEnabled = false;
+    m_rxBuffer.clear();
+    emit protocolDiagnostic(QStringLiteral("图像接收已恢复为内置解析器"));
+    emit protocolProfileLoadFinished(true, QString(), QString());
 }
 
 SerialPortImage::~SerialPortImage() {
@@ -675,6 +1059,8 @@ SerialPortImage::~SerialPortImage() {
 
 // ── Worker slots ──
 void SerialPortImage::onOpenPort(const QString &name, int baud) {
+    m_protocolDecoder.reset();
+    m_rxBuffer.clear();
     if (SerialPort::openSerialDevice(name, baud)) {
         startFrameWatch();
         emit portOpened(true);
@@ -693,6 +1079,10 @@ void SerialPortImage::onClosePort()  {
     m_lastexguidesetting = -1;
     m_send20msTimeSyncSent = false;
     m_abNeedReset = true;
+    if (timer)
+        timer->stop();
+    m_protocolDecoder.reset();
+    m_rxBuffer.clear();
     SerialPort::close();
     emit portClosed();
 
@@ -703,81 +1093,103 @@ void SerialPortImage::onClosePort()  {
     }
 }
 void SerialPortImage::onScanPorts()  { SerialPort::scanPorts(); emit portsChanged(m_availablePorts); }
-void SerialPortImage::onSendData(image_send_frame frame) { 
-    //串口未打开时不发：10分钟周期时间同步会一直触发，避免每拍都打印一次写失败告警
-    if (!isOpen()) {
-        // 本次请求没有发出去，弹出配对令牌，避免后续样本错配到这次点击上
+void SerialPortImage::onSendCommand(ProtocolCommandRequest request)
+{
+    if (!isOpen() || !m_protocolEncoder.isConfigured() || !timer) {
         SendLat::discardClick(SendLat::Image);
+        if (!m_protocolEncoder.isConfigured())
+            emit protocolDiagnostic(QStringLiteral("配置化图像协议未启用，命令未发送"));
         return;
     }
-    //校验位在定时器每拍发送前统一计算，这里无需预计算
-    auto data= QByteArray(reinterpret_cast<const char*>(&frame), sizeof(frame));
 
-    //引入定时器，每20ms发送一次
-    int sendCount = 0;
-    static quint16 num=0;
-    
-    timer->setInterval(20); // 20ms
-    // 先断开旧连接，避免重复绑定导致 lambda 被多次触发
+    QByteArray initialFrame;
+    QString encodeError;
+    if (!m_protocolEncoder.encode(request, &initialFrame, &encodeError)) {
+        SendLat::discardClick(SendLat::Image);
+        emit protocolDiagnostic(QStringLiteral("图像命令编码失败: ") + encodeError);
+        return;
+    }
+
     disconnect(timer, &QTimer::timeout, this, nullptr);
-    // 连接定时器的超时信号
-    connect(timer, &QTimer::timeout, this, [=]() mutable {
-        // 流水号：先写当前值（从 0 开始），发送成功后再递增
-        data[3] = static_cast<char>(num & 0xFF);        // 低字节
-        data[4] = static_cast<char>((num >> 8) & 0xFF); // 高字节
-
-        //发一拍处理
-        if(sendCount >= 1){
-            data[46]=0x00; //跟踪修正指令
-            data[61]=0x00; //时间同步指令
+    int sendCount = 0;
+    timer->setInterval(20);
+    connect(timer, &QTimer::timeout, this,
+            [this, request, sendCount]() mutable {
+        QVariantMap values = request.values;
+        values.insert(QStringLiteral("aFrameSequence"), m_commandSequence);
+        if (sendCount >= 1) {
+            values.insert(QStringLiteral("trackingCorrectionCmd"), 0);
+            values.insert(QStringLiteral("timeSync"), 0);
         }
-        // 时间只在时间同步信号为1的时候发送一次即可
-        //writeUint64LE(reinterpret_cast<quint8*>(data.data()) + 62, beijingNowUtcMs());
-        //加入发三拍处理
-        if(sendCount >= 3){
-            data[5]=0x00;    //导引头控制字
-            data[6]=0x00;    //光学参数装订控制字
-            data[60]=0x00;   //拍摄参考图
+        if (sendCount >= 3) {
+            values.insert(QStringLiteral("seekerCtrlWord"), 0);
+            values.insert(QStringLiteral("opticalParamCtrl"), 0);
+            values.insert(QStringLiteral("captureRefImgCmd"), 0);
         }
 
-        //控制导引头调节机构运动和波门调整在最后几帧要发0,否则导引头会认为还要继续运动。也可以改成松开按钮后置零并发送几拍0
-        // if(sendCount >= 7)
-        // {
-        //     data[54]=0x00;    
-        //     data[55]=0x00;    
-        //     data[56]=0x00;    
-        //     data[57]=0x00;  
-        //     data[59]=0x00;    
-        // }
-
-        //更新数据后重新计算并填入校验位
-        uint16_t crc = crc16_ccitt_fast(reinterpret_cast<const uint8_t*>(data.constData()), data.size() - sizeof(uint16_t));
-        data[222] = static_cast<char>(crc & 0xFF);        // 低字节
-        data[223] = static_cast<char>((crc >> 8) & 0xFF); // 高字节
-
-        // qDebug() << "SerialPortImage::onSendData:" << data.toHex();
-        // 发送延迟探针打点：本次请求的第一次 write（补发拍由探针内部忽略）。
-        // 注意上面那行 qDebug 的开销会被计入延迟，要拿干净数字请关掉逐帧打印。
-        SendLat::markSend(SendLat::Image);
-        // 发送数据
-        qint64 count=SerialPort::send(data);
-        //发送成功才递增流水号（失败则下帧重发同一流水号）
-        if(count >= 224){
-            num += 1;
-        }
-        sendCount++;
-
-        // 发送10次后停止并销毁定时器
-        if (sendCount >= 10) {
+        ProtocolCommandRequest tickRequest = request;
+        tickRequest.values = values;
+        QByteArray data;
+        QString error;
+        if (!m_protocolEncoder.encode(tickRequest, &data, &error)) {
+            emit protocolDiagnostic(
+                        QStringLiteral("图像命令编码失败: ") + error);
             timer->stop();
-            // timer->deleteLater();
+            return;
         }
-    });
 
-    // 启动定时器（等20ms后才发送一次）
+        SendLat::markSend(SendLat::Image);
+        const qint64 count = SerialPort::send(data);
+        if (count >= data.size())
+            ++m_commandSequence;
+        ++sendCount;
+        if (sendCount >= 10)
+            timer->stop();
+    });
     timer->start();
 }
 void SerialPortImage::onReadyRead()
+{
+    if (!m_protocolReceiveEnabled) {
+        onReadyReadLegacy();
+        return;
+    }
+
+    const ProtocolDecodeBatch batch =
+            m_protocolDecoder.append(m_serialPort->readAll());
+    if (!batch.errors.isEmpty()) {
+        const ProtocolDecodeError &error = batch.errors.first();
+        emit protocolDiagnostic(
+                    QStringLiteral("图像协议帧%1: %2")
+                    .arg(error.frameName.isEmpty()
+                         ? QString()
+                         : QStringLiteral(" [") + error.frameName + QStringLiteral("]"),
+                         error.message));
+    }
+    for (const CanonicalSeekerFrame &frame : batch.frames)
+        handleDecodedFrame(frame);
+}
+
+void SerialPortImage::handleDecodedFrame(const CanonicalSeekerFrame &frame)
+{
+    m_azimuth = frame.canonicalNumber(
+                QStringLiteral("measurement.frameAzimuthDeg"));
+    m_pitch = frame.canonicalNumber(
+                QStringLiteral("measurement.frameElevationDeg"));
+
+    emit canonicalFrameReceived(frame);
+
+    if (exindex == ExguideMode && exguidesetting == Exguide_1s) {
+        exGuideMeasurement sample;
+        sample.sourceId = 3;
+        sample.azimuth = m_azimuth;
+        sample.elevation = m_pitch;
+        sample.timestampMs = QDateTime::currentMSecsSinceEpoch();
+        emit exGuideMeasurementReady(sample);
+    }
+}
+
+void SerialPortImage::onReadyReadLegacy()
 {
     // 仿照 laser 串口的处理：串口驱动一次 readyRead 到达的数据不一定是一整帧，
     // 先存入接收缓冲，找到帧头 0x77 0xAB 后再按固定帧长切出完整一帧交给 parseData
