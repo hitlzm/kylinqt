@@ -1,5 +1,6 @@
 import QtQuick 2.12
 import QtQuick.Layouts 1.12
+import QtQuick.Dialogs 1.3
 import VlcVideo 1.0
 import taoQuick 1.0
 import "./"
@@ -52,7 +53,11 @@ Rectangle {
     readonly property int _streamStallTimeoutMs: 3000
 
     // 拖框只用显示坐标，继续直接显示实时 GPU 纹理。松手后才为模板跟踪回读。
-    readonly property bool cpuFrameConsumer: _templateTrackingStarted
+    readonly property bool cpuFrameConsumer: isCcd && ccdYolo.enabled
+                                             && ccdYolo.ready && streamPlaying
+    onStreamPlayingChanged: {
+        if (isCcd) ccdYolo.setStreamActive(streamPlaying)
+    }
     onCpuFrameConsumerChanged: videoPlayer.setCpuFrameConsumer(cpuFrameConsumer)
     onTemplateSelectionArmedChanged:
         videoPlayer.targetSelectionMode = templateSelectionArmed
@@ -133,6 +138,44 @@ Rectangle {
         anchors.topMargin: 2
         anchors.bottom: videoBorder.bottom
         anchors.bottomMargin: 2
+    }
+
+    Rectangle {
+        visible: root.isCcd && root.streamConnected
+        anchors.left: videoPlayer.left
+        anchors.right: videoPlayer.right
+        anchors.bottom: videoPlayer.bottom
+        height: yoloStatus.implicitHeight + 8
+        color: "#AA000000"
+        z: 2
+        Text {
+            id: yoloStatus
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.margins: 4
+            anchors.verticalCenter: parent.verticalCenter
+            color: ccdYolo.ready ? "#69F0AE" : "#FFB74D"
+            font.pixelSize: 11
+            wrapMode: Text.Wrap
+            text: !ccdYolo.enabled ? "YOLO 识别已关闭"
+                : (!ccdYolo.ready ? ccdYolo.status
+                : "X100 YOLO  " + ccdYolo.count + " 个目标  "
+                  + ccdYolo.inferenceMs.toFixed(1) + " ms  "
+                  + ccdYolo.fps.toFixed(1) + " 次/秒")
+        }
+    }
+
+    FileDialog {
+        id: yoloModelDialog
+        title: "选择 X100 编译模型 JSON（同目录需有 so、params、tar）"
+        nameFilters: ["X100 model (*.json)"]
+        onAccepted: yoloLabelsDialog.open()
+    }
+    FileDialog {
+        id: yoloLabelsDialog
+        title: "选择模型类别文件（每行一个类别）"
+        nameFilters: ["Labels (*.names *.txt)", "All files (*)"]
+        onAccepted: ccdYolo.importModel(yoloModelDialog.fileUrl, fileUrl)
     }
 
     // 拖动过程中显示真实控件坐标下的框选矩形。框选完成后的跟踪框
@@ -250,6 +293,22 @@ Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 40
             onClicked: root.beginTemplateSelection()
+        }
+
+        CusButton_Blue {
+            visible: root.isCcd
+            text: ccdYolo.enabled ? "关闭识别" : "开启识别"
+            Layout.fillWidth: true
+            Layout.preferredHeight: 40
+            onClicked: ccdYolo.enabled = !ccdYolo.enabled
+        }
+
+        CusButton_Blue {
+            visible: root.isCcd
+            text: "导入模型"
+            Layout.fillWidth: true
+            Layout.preferredHeight: 40
+            onClicked: yoloModelDialog.open()
         }
 
         CusButton_Blue {

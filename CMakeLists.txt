@@ -24,7 +24,9 @@ set(KYLIN_PROTOCOL_SOURCES
     protocols/protocols.qrc
 )
 
-set(OpenCV_DIR "E:/opencv-4.2.0/DNN/install")
+if(WIN32 AND NOT OpenCV_DIR)
+    set(OpenCV_DIR "E:/opencv-4.2.0/DNN/install" CACHE PATH "OpenCV package directory")
+endif()
 
 include(taoQuick.cmake)
 # QtCreator supports the following variables for Android, which are identical to qmake Android variables.
@@ -42,30 +44,26 @@ include(taoQuick.cmake)
 #    endif()
 #endif()
 
-# libmpv 库路径
-set(MPV_ROOT "E:/QTproject/mpv" CACHE PATH "libmpv SDK root")
-
-# libmpv SDK 头文件、导入库和运行库
-find_path(MPV_INCLUDE_DIR mpv/client.h
-    PATHS "${MPV_ROOT}/include"
-    NO_DEFAULT_PATH)
-find_file(MPV_LIBRARY
-    NAMES libmpv.dll.a libmpv.a mpv.lib libmpv.lib
-    PATHS "${MPV_ROOT}" "${MPV_ROOT}/lib"
-    NO_DEFAULT_PATH)
-find_file(MPV_DLL
-    NAMES libmpv-2.dll mpv-2.dll
-    PATHS "${MPV_ROOT}" "${MPV_ROOT}/bin"
-    NO_DEFAULT_PATH)
-
-# Eigen（坐标变换头文件）
+if(WIN32)
+    set(MPV_ROOT "E:/QTproject/mpv" CACHE PATH "libmpv SDK root")
+    find_path(MPV_INCLUDE_DIR mpv/client.h PATHS "${MPV_ROOT}/include" NO_DEFAULT_PATH)
+    find_file(MPV_LIBRARY NAMES libmpv.dll.a libmpv.a mpv.lib libmpv.lib
+              PATHS "${MPV_ROOT}" "${MPV_ROOT}/lib" NO_DEFAULT_PATH)
+    find_file(MPV_DLL NAMES libmpv-2.dll mpv-2.dll
+              PATHS "${MPV_ROOT}" "${MPV_ROOT}/bin" NO_DEFAULT_PATH)
+else()
+    find_path(MPV_INCLUDE_DIR mpv/client.h)
+    find_library(MPV_LIBRARY NAMES mpv)
+endif()
 find_path(EIGEN_INCLUDE_DIR Eigen/Dense
     PATHS "E:/onnxruntime/cmake/external/eigen"
           "E:/matlab2/toolbox/shared/robotics/externalDependency/eigen/include/eigen3"
-    NO_DEFAULT_PATH)
+    PATH_SUFFIXES eigen3)
+if(NOT MPV_INCLUDE_DIR OR NOT MPV_LIBRARY OR NOT EIGEN_INCLUDE_DIR)
+    message(FATAL_ERROR "Install libmpv and Eigen development headers (or set MPV_ROOT/EIGEN_INCLUDE_DIR)")
+endif()
 
-
-find_package(Qt5 COMPONENTS Core Quick Gui SerialPort Gamepad Network Widgets QuickControls2 REQUIRED REQUIRED)
+find_package(Qt5 5.12 COMPONENTS Core Quick Gui SerialPort Gamepad Network Widgets QuickControls2 REQUIRED)
 find_package(OpenCV REQUIRED)
 
 if(NOT OPENCV_BIN_DIR)
@@ -73,40 +71,31 @@ if(NOT OPENCV_BIN_DIR)
     get_filename_component(OPENCV_BIN_DIR "${OpenCV_DIR}/x64/mingw/bin" ABSOLUTE)
 endif()
 
-# ── ONNX Runtime ──
-# 需指向包含 include/onnxruntime_cxx_api.h 与 lib/ 库文件的 ONNX Runtime 安装目录。
-# 注意：本工程使用 MinGW 工具链，ONNX Runtime 必须是 MinGW 兼容的构建产物
-#（官方 Release 为 MSVC ABI，无法直接链接；需用相同工具链自行编译）。
-set(ONNXRUNTIME_ROOT "" CACHE PATH "ONNX Runtime install prefix (must contain include/ and lib/)")
-if(NOT ONNXRUNTIME_ROOT)
-    set(ONNXRUNTIME_ROOT "E:/onnxruntime-1.5.3/onnxruntime-1.5.3/build/install")
+# X100 vendor runtime is AArch64 Linux only. Desktop builds report unavailable;
+# they never silently substitute CPU inference for an NPU benchmark.
+set(_npu_default OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(_npu_default ON)
 endif()
-
-# 源码树中公共头文件位于 include/onnxruntime/core/session/，安装包中位于 include/
-find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
-    PATHS "${ONNXRUNTIME_ROOT}/include"
-          "${ONNXRUNTIME_ROOT}/include/onnxruntime/core/session"
-    NO_DEFAULT_PATH)
-find_path(ONNXRUNTIME_C_API_INCLUDE_DIR onnxruntime_c_api.h
-    PATHS "${ONNXRUNTIME_ROOT}/include"
-          "${ONNXRUNTIME_ROOT}/include/onnxruntime/core/session"
-    NO_DEFAULT_PATH)
-find_library(ONNXRUNTIME_LIBRARY
-    NAMES onnxruntime libonnxruntime
-    PATHS "${ONNXRUNTIME_ROOT}/lib"
-          "${ONNXRUNTIME_ROOT}/lib64"
-          "${ONNXRUNTIME_ROOT}/bin"
-    NO_DEFAULT_PATH)
-find_file(ONNXRUNTIME_DLL onnxruntime.dll
-    PATHS "${ONNXRUNTIME_ROOT}/bin" "${ONNXRUNTIME_ROOT}/lib"
-    NO_DEFAULT_PATH)
-
-if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_C_API_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
-    set(ONNXRUNTIME_DETECTOR_SOURCE opencv/onnxyolov5detector.cpp)
-    message(STATUS "ONNX Runtime found: ${ONNXRUNTIME_ROOT}")
-else()
-    set(ONNXRUNTIME_DETECTOR_SOURCE opencv/onnxyolov5detector_stub.cpp)
-    message(WARNING "ONNX Runtime not found; building without YOLO inference")
+option(KYLIN_USE_PHYTIUM_NPU "Use Phytium X100 phyAIEngine" ${_npu_default})
+set(PHYTIUM_NPU_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/phytium_npu"
+    CACHE PATH "Phytium NPU SDK directory")
+set(NPU_DETECTOR_SOURCE opencv/phytiumyolodetector_stub.cpp)
+if(KYLIN_USE_PHYTIUM_NPU)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        message(FATAL_ERROR "Bundled Phytium runtime requires AArch64 Linux")
+    endif()
+    set(NPU_DETECTOR_SOURCE opencv/phytiumyolodetector.cpp)
+    foreach(_lib phyaiengine npucompiler PHYDNN npusession tvm_runtime phycustom)
+        set(_path "${PHYTIUM_NPU_ROOT}/lib/lib${_lib}.so")
+        if(NOT EXISTS "${_path}")
+            message(FATAL_ERROR "Missing NPU runtime: ${_path}")
+        endif()
+        list(APPEND PHYTIUM_NPU_LIBRARIES "${_path}")
+    endforeach()
+    if(NOT EXISTS "${PHYTIUM_NPU_ROOT}/include/phyAIEngine.h")
+        message(FATAL_ERROR "Missing phyAIEngine.h")
+    endif()
 endif()
 
 if(ANDROID)
@@ -141,8 +130,10 @@ else()
       vlcvideo/VlcFrameItem.cpp
       vlcvideo/videodisplaygeometry.h
       #opencv/onnxyolodetector.cpp
-      ${ONNXRUNTIME_DETECTOR_SOURCE}
-      opencv/onnxyolov5detector.h
+      ${NPU_DETECTOR_SOURCE}
+      opencv/phytiumyolodetector.h
+      opencv/yolocontroller.cpp
+      opencv/yolocontroller.h
       opencv/streamprocessor.cpp
       opencv/targettracker.cpp
       opencv/targettracker.h
@@ -177,12 +168,22 @@ target_include_directories(kylinqt PRIVATE
     ${EIGEN_INCLUDE_DIR}
 )
 
-if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_C_API_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
-    target_include_directories(kylinqt PRIVATE
-        ${ONNXRUNTIME_INCLUDE_DIR}
-        ${ONNXRUNTIME_C_API_INCLUDE_DIR}
-    )
+if(KYLIN_USE_PHYTIUM_NPU)
+    target_compile_definitions(kylinqt PRIVATE KYLIN_WITH_PHYTIUM_NPU=1)
+    target_include_directories(kylinqt PRIVATE "${PHYTIUM_NPU_ROOT}/include")
+    target_link_libraries(kylinqt PRIVATE ${PHYTIUM_NPU_LIBRARIES} pthread dl)
+    set_target_properties(kylinqt PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE
+                          INSTALL_RPATH "$ORIGIN/lib")
+    add_custom_command(TARGET kylinqt POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:kylinqt>/lib"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${PHYTIUM_NPU_ROOT}/lib" "$<TARGET_FILE_DIR:kylinqt>/lib"
+        COMMAND ${CMAKE_COMMAND} -E remove -f "$<TARGET_FILE_DIR:kylinqt>/lib/libphydnn.so"
+        COMMAND ${CMAKE_COMMAND} -E create_symlink libPHYDNN.so "$<TARGET_FILE_DIR:kylinqt>/lib/libphydnn.so")
 endif()
+add_custom_command(TARGET kylinqt POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/model" "$<TARGET_FILE_DIR:kylinqt>/model"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/labels" "$<TARGET_FILE_DIR:kylinqt>/labels"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/run_kylinqt.sh" "$<TARGET_FILE_DIR:kylinqt>/run_kylinqt.sh")
 
 target_compile_definitions(kylinqt
   PRIVATE
@@ -209,9 +210,7 @@ add_custom_command(TARGET kylinqt POST_BUILD
         "$<TARGET_FILE_DIR:kylinqt>/protocols/legacy_image_v1.json"
 )
 
-if(ONNXRUNTIME_LIBRARY)
-    target_link_libraries(kylinqt PRIVATE ${ONNXRUNTIME_LIBRARY})
-endif()
+
 
 if(WIN32)
     target_link_libraries(kylinqt PRIVATE ws2_32)
@@ -221,6 +220,13 @@ endif()
 option(KYLINQT_BUILD_SELFTESTS "Build kylinqt command-line self-tests" OFF)
 if(KYLINQT_BUILD_SELFTESTS)
     enable_testing()
+    add_executable(kylinqt_phytiumyolo_selftest
+        opencv/phytiumyolo_selftest.cpp opencv/phytiumyolodetector.cpp)
+    target_compile_definitions(kylinqt_phytiumyolo_selftest PRIVATE KYLIN_WITH_PHYTIUM_NPU=1)
+    target_include_directories(kylinqt_phytiumyolo_selftest PRIVATE
+        "${PHYTIUM_NPU_ROOT}/include" ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(kylinqt_phytiumyolo_selftest PRIVATE Qt5::Core ${OpenCV_LIBS})
+    add_test(NAME phytiumyolo_selftest COMMAND kylinqt_phytiumyolo_selftest)
     add_executable(kylinqt_program_tracking_file_selftest
         tests/program_tracking_file_selftest.cpp
         utils/program_tracking_file.cpp
@@ -308,6 +314,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${OpenCV_INCLUDE_DIRS}  # OpenCV的头文件路径
 )
 
+if(WIN32)
 set(OPENCV_DLLS
     libopencv_core420.dll
     libopencv_imgproc420.dll
@@ -335,10 +342,4 @@ if(MPV_DLL)
     )
 endif()
 
-if(ONNXRUNTIME_DLL)
-    add_custom_command(TARGET kylinqt POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${ONNXRUNTIME_DLL}"
-            "$<TARGET_FILE_DIR:kylinqt>"
-    )
-endif()
+endif() # WIN32 runtime DLL deployment

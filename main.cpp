@@ -21,6 +21,7 @@
 #include "vlcvideo/VlcFrameItem.h"
 #include "opencv/streamprocessor.h"
 #include "opencv/targettrackingcontroller.h"
+#include "opencv/yolocontroller.h"
 #include "handle/myhandle.h"
 #include "ModeControl/ModeController.h"
 #include "log/LogManager.h"
@@ -171,6 +172,8 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("logManager", logManager);
     engine.rootContext()->setContextProperty("dataRecorder", dataRecorder);
     engine.rootContext()->setContextProperty("targetTracker", targetTracker);
+    YoloController yoloController;
+    engine.rootContext()->setContextProperty("ccdYolo", &yoloController);
     qmlRegisterType<VlcVideoItem>("VlcVideo", 1, 0, "VlcVideo");
     qmlRegisterType<VlcFrameItem>("VlcVideo", 1, 0, "VlcFrame");
 
@@ -590,7 +593,7 @@ int main(int argc, char *argv[])
         // ── 视频流目标检测：VlcVideoItem → StreamProcessor（工作线程）→ 回传显示 / CCD 目标中心 ──
         streamProc = new StreamProcessor;   // 无父对象，随后移入视频处理线程
         streamThread = new QThread;
-        targetTracker->setProcessor(streamProc);
+        yoloController.setProcessor(streamProc); // Template bridge is intentionally disconnected.
 
         // 双路视频：按 objectName 明确区分导引头和 CCD，不能再取“第一个”
         // VlcVideoItem。视觉推理固定消费 CCD，录像暂时沿用导引头画面。
@@ -602,6 +605,12 @@ int main(int argc, char *argv[])
 
             if (ccdVlcItem) {
                 streamProc->setVideoSource(ccdVlcItem);
+                streamProc->setRotation(ccdVlcItem->displayRotationDegrees());
+                QObject::connect(ccdVlcItem, &VlcVideoItem::displayRotationChanged,
+                                 &app, [ccdVlcItem, streamProc] {
+                    QMetaObject::invokeMethod(streamProc, "setRotation", Qt::QueuedConnection,
+                        Q_ARG(double, ccdVlcItem->displayRotationDegrees()));
+                });
             } else {
                 qWarning() << "[main] ccdVideoPlayer not found; StreamProcessor will run without video source";
             }
@@ -618,69 +627,22 @@ int main(int argc, char *argv[])
             qWarning() << "[main] QML root object missing; StreamProcessor will run without video source";
         }
 
-        // YOLO 检测已停用。CCD 外引导目标中心只由手动框选后的模板匹配提供。
-        // 原有模型加载代码保留在下面，后续需要恢复 YOLO 时再打开。
-#if 0
-        // 加载 YOLO 模型：优先可执行文件目录下的 models/，其次可执行文件目录、工作目录
         const QString appDir = QCoreApplication::applicationDirPath();
-        QDir parentDir(appDir);
-        parentDir.cdUp();  // 回到父目录
-        QStringList modelCandidates;
-        modelCandidates << appDir + "/models/best.onnx"
-                        << appDir + "/best.onnx"
-                        << parentDir.filePath("models/best.onnx")
-                        << parentDir.filePath("best.onnx")
-                        << QStringLiteral("E:/QTproject/yolov3model2/best.onnx")
-                        << QStringLiteral("E:/QTproject/ONNXRUNTIME2/model/best.onnx");
-        QString modelPath;
-        for (const QString &candidate : modelCandidates) {
-            if (QFileInfo::exists(candidate)) {
-                modelPath = candidate;
-                break;
-            }
-        }
-        // 推理参数与参考工程一致（best.onnx 为单类 armored_vehicle 模型）
-        streamProc->setConfThreshold(0.4f);
-        streamProc->setNmsThreshold(0.5f);
-        streamProc->setInputSize(416, 416);
-        if (!modelPath.isEmpty()) {
-            QString namesPath;
-            QStringList namesCandidates;
-            namesCandidates << QFileInfo(modelPath).dir().filePath("test.names")
-                            << QFileInfo(modelPath).dir().filePath("best.names")
-                            << appDir + "/test.names"
-                            << QStringLiteral("E:/QTproject/yolov4model/test.names");
-            for (const QString &candidate : namesCandidates) {
-                if (QFileInfo::exists(candidate)) {
-                    namesPath = candidate;
-                    break;
-                }
-            }
-            // 路径只传给工作对象；实际加载在 StreamProcessor::start() 中执行，
-            // 避免 ONNX 初始化阻塞登录后的 QML 首帧。
-            streamProc->setModelFiles(modelPath, namesPath);
-        } else {
-            qWarning() << "[main] 未找到 YOLO 模型文件（已禁用检测，仅透传视频帧）:"
-                       << modelCandidates.join(" / ");
-        }
-#endif
+        const QString modelPath = qEnvironmentVariable("KYLIN_YOLO_MODEL",
+                                                       appDir + "/model/best_x100");
+        const QString namesPath = qEnvironmentVariable("KYLIN_YOLO_LABELS",
+                                                       appDir + "/labels/test.names");
+        streamProc->setModelFiles(modelPath, namesPath);
         streamProc->setTargetFps(30);
 
-        // 模板匹配目标中心 → CCD 串口（主线程）。
+        // YOLO 最高置信度检测中心 → CCD 串口（主线程）；无结果时发送无效中心。
         QObject::connect(streamProc, &StreamProcessor::targetCenterChanged,
                          ccdPort,    &SerialPortCCD::recvTargetCenter,
                          Qt::QueuedConnection);
         QObject::connect(streamProc, &StreamProcessor::errorOccurred, [](const QString &msg) {
             qWarning() << "[StreamProcessor]" << msg;
         });
-        // YOLO 推理门控已停用。模板跟踪由框选和
-        // TargetTrackingController 独立启动，不再依赖 YOLO 推理请求。
-#if 0
-        QObject::connect(&m_modeController, &ModeController::ccdInferenceRequestChanged,
-                         streamProc, &StreamProcessor::setInferenceEnabled,
-                         Qt::QueuedConnection);
-        streamProc->setInferenceEnabled(m_modeController.ccdInferenceRequested());
-#endif
+        // Detection can be tested independently of turntable mode from the CCD panel.
 
         // 线程启动 → 开始处理；finished → 退出线程并回收
         QObject::connect(streamThread, &QThread::started, streamProc, &StreamProcessor::start);

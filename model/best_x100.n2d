@@ -1,0 +1,507 @@
+[
+    {
+        "device": "nna",
+        "name": "layer_concatenate_129",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_reshape_77",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_scatter_nd_76",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_scatter_nd_72",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_scatter_nd_65",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_scatter_nd",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_sigmoid_reshape_4D_to_5D",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_sigmoid",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_transpose_reshape_5D_to_4D",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_transpose",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_reshape",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_50",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_48",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu_46",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_45",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_43",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu_41",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_40",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_38",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu_36",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_35",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_33",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_max_pool2d_31",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_pad",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu_29",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_28",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_26",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_max_pool2d_24",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu_23",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_22",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_20",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_max_pool2d_18",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu_17",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_16",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_14",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_max_pool2d_12",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu_11",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_10",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_8",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_max_pool2d_6",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu_5",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_4",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_2",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_max_pool2d",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu_82",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_81",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_79",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_reshape_55",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_broadcast_to",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_multiply__add",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_multiply",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_strided_slice",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_reshape_64",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_broadcast_to_63",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_multiply_62",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_power",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_multiply_59",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_strided_slice_57",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_reshape_71",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_broadcast_to_70",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_multiply_69",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_strided_slice_67",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_reshape_75",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_broadcast_to_74",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_reshape_128",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_scatter_nd_127",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_scatter_nd_123",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_scatter_nd_116",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_scatter_nd_105",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_sigmoid_94_reshape_4D_to_5D",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_sigmoid_94",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_transpose_93_reshape_5D_to_4D",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_transpose_93",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_reshape_92",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_91",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_89",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_leaky_relu_87",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_bias_add_86",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_nn_conv2d_84",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_concatenate",
+        "type": "NODE"
+    },
+    {
+        "device": "cpu",
+        "name": "layer_image_resize2d",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_reshape_104",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_broadcast_to_103",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_multiply_98__add",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_multiply_98",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_strided_slice_96",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_reshape_115",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_broadcast_to_114",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_multiply_113",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_power_111",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_multiply_109",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_strided_slice_107",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_reshape_122",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_broadcast_to_121",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_multiply_120",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_strided_slice_118",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_reshape_126",
+        "type": "NODE"
+    },
+    {
+        "device": "nna",
+        "name": "layer_broadcast_to_125",
+        "type": "NODE"
+    }
+]

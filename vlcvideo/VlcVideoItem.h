@@ -91,6 +91,8 @@ public:
     // ── StreamProcessor 接口 ──────────────────────────────
     /// 获取最新解码帧的深拷贝（线程安全，供外部消费者如 StreamProcessor 调用）
     QImage grabFrame() const;
+    // Thread-safe: discard an expired detection overlay and resume raw display.
+    void clearProcessedFrame();
 
     /// 提交处理后的帧用于渲染显示（线程安全，供 StreamProcessor 回传）。
     /// displayOriented=true 表示处理帧已经完成旋转和裁剪，渲染器不得重复应用

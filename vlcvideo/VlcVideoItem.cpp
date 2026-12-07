@@ -977,7 +977,7 @@ void VlcVideoItem::setCcdSource(bool on)
 
 bool VlcVideoItem::targetSelectionSupported() const
 {
-    return m_ccdSource.load() || isKnownCcdStreamUrl(m_source);
+    return false; // NPU branch: automatic YOLO replaces CCD template selection.
 }
 
 void VlcVideoItem::setCcdDisplayRotationEnabled(bool on)
@@ -1052,6 +1052,18 @@ QImage VlcVideoItem::grabFrame() const
     // 渲染线程会在原缓冲上原位覆写（glReadPixels 直接写 buf.bits()），
     // 必须深拷贝，否则调用方持有的 QImage 会在下一帧渲染时被改写，产生撕裂帧
     return m_frameBuf[m_readyIdx].copy();
+}
+
+void VlcVideoItem::clearProcessedFrame()
+{
+    {
+        QMutexLocker lock(&m_frameMutex);
+        m_processedFrame = QImage();
+        m_hasProcessedFrame = false;
+        m_processedFrameDisplayOriented = false;
+        m_frameUpdated = true; // Force synchronize() to replace the uploaded overlay.
+    }
+    QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
 }
 
 void VlcVideoItem::submitProcessedFrame(const QImage &frame,
