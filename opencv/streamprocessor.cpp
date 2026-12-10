@@ -347,6 +347,7 @@ void StreamProcessor::startTemplateTracking(int centerX,
     m_templateDisplayFilter.reset();
     m_lastProcessedSource = nullptr;
     m_lastProcessedFrameSerial = 0;
+    m_trackingGeometryValid = false;
     m_templateRequestCenterX = centerX;
     m_templateRequestCenterY = centerY;
     m_templateRequestWidth = std::max(1, boxWidth);
@@ -384,6 +385,7 @@ void StreamProcessor::stopTemplateTracking()
     m_templateTimestamp.invalidate();
     m_lastProcessedSource = nullptr;
     m_lastProcessedFrameSerial = 0;
+    m_trackingGeometryValid = false;
     m_centerX = -1;
     m_centerY = -1;
     emit targetCenterChanged(-1, -1);
@@ -489,13 +491,33 @@ void StreamProcessor::processFrame() {
     }();
 
     const int targetInterval = std::max(5, 1000 / m_targetFps);
-    const bool templateProcessingActive =
+    bool templateProcessingActive =
             m_templateTrackingActive || m_templateTrackRequestPending;
     const bool templateFrameActive =
             templateProcessingActive || m_templatePassthroughAfterLost;
     VlcVideoItem *activeSource =
             templateFrameActive && m_templateVideoSource
             ? m_templateVideoSource : m_videoSource;
+    const double displayRotationDegrees = activeSource
+            ? activeSource->displayRotationDegrees() : 0.0;
+    const auto invalidateGeometry = [&]() {
+        m_templateTracker.reset();
+        m_templateDisplayFilter.reset();
+        m_trackingGeometryValid = false;
+        m_templateTrackRequestPending = false;
+        m_templateTrackingActive = false;
+        m_templatePassthroughAfterLost = true;
+        templateProcessingActive = false;
+        TrackResult lost;
+        lost.status = TrackStatus::Lost;
+        publishTemplateTrack(lost, nullptr, cv::Mat());
+        emit errorOccurred(QStringLiteral("视频源或画面几何发生变化，请重新框选目标"));
+    };
+    if (m_trackingGeometryValid
+            && (activeSource != m_trackingGeometrySource
+                || std::abs(displayRotationDegrees - m_trackingRotationDegrees) > 1e-9)) {
+        invalidateGeometry();
+    }
     // 完成框选后才启动 CPU 处理，跟踪丢失后继续实时透传。
     if (!templateFrameActive
             || (activeSource && !activeSource->cpuFrameConsumer())) {
@@ -511,6 +533,10 @@ void StreamProcessor::processFrame() {
         quint64 frameSerial = 0;
         QImage rawFrame = activeSource->grabFrame(&frameSerial);
         if (!rawFrame.isNull()) {
+            if (m_trackingGeometryValid
+                    && cv::Size(rawFrame.width(), rawFrame.height()) != m_trackingSourceSize) {
+                invalidateGeometry();
+            }
             // QTimer 可能快于视频出帧；同一张 CPU 帧不能重复确认或积攒位移。
             if (activeSource == m_lastProcessedSource
                     && frameSerial == m_lastProcessedFrameSerial) {
@@ -531,8 +557,6 @@ void StreamProcessor::processFrame() {
         return;
     }
 
-    const double displayRotationDegrees = activeSource
-            ? activeSource->displayRotationDegrees() : 0.0;
     cv::Mat frame = makeDisplayOrientedFrame(
                 sourceFrame, displayRotationDegrees);
     if (frame.empty()) {
@@ -575,6 +599,10 @@ void StreamProcessor::processFrame() {
                             QStringLiteral("模板跟踪初始化失败：框选区域无效或小于最小目标尺寸"));
             } else {
                 initializedThisFrame = true;
+                m_trackingGeometrySource = activeSource;
+                m_trackingSourceSize = sourceFrame.size();
+                m_trackingRotationDegrees = displayRotationDegrees;
+                m_trackingGeometryValid = true;
                 result = m_templateTracker.process(gray, timestampNs);
             }
         } else {
@@ -588,6 +616,7 @@ void StreamProcessor::processFrame() {
             m_templateTrackingActive = false;
             m_templatePassthroughAfterLost = true;
             m_templateDisplayFilter.reset();
+            m_trackingGeometryValid = false;
         }
 
         if (m_templateTracker.isInitialized()) {

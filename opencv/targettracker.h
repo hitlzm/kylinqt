@@ -55,6 +55,7 @@ struct TrackConfig
     double kcfMotionConsistencySupport = 0.15; // KCF 峰处运动支持低于该值时判定为被静止背景吸住，
                                                // 本帧不采用 KCF 位置，KCF 得分对模板候选取中性。
 
+    bool enableBackgroundMotionCompensation = true; // 关闭时使用原始帧差，供基线比较。
     bool enableMotionGate = true;                     // 是否使用局部帧差提供运动证据。
     int motionAssistIntervalFrames = 6;               // 周期性运动辅助检查的间隔（帧），0 关闭周期检查。
     double motionAssistWeight = 0.3;                  // 融合中心位置时，运动区域中心所占的权重。
@@ -97,6 +98,7 @@ struct TrackResult
     qint64 frameTimestampNs = 0;            // 调用方传入的本帧时间戳（纳秒）。
     qint64 processTimeUs = 0;               // 本次 process() 调用的耗时（微秒）。
 
+    bool backgroundMotionReliable = false; // 本帧帧差具备可靠配准；启用运动门控且关闭补偿时为 true。
     bool templateUpdated = false;           // 本帧是否更新了当前模板。
     bool motionAssisted = false;            // 本帧输出的位置是否采用了运动辅助。
     bool motionJumpRejected = false;        // 本帧是否拒绝了运动辅助给出的位置跳变。
@@ -253,6 +255,7 @@ private:
     cv::Mat m_motionMask;
     cv::Rect m_motionUnionRect;
     bool m_hasMotionMask = false;
+    bool m_backgroundMotionReliable = false;
     cv::Point2f m_lastAcceptedCenter;
     bool m_hasLastAcceptedCenter = false;
     float m_lastAcceptedAppearance = 0.0f;

@@ -73,6 +73,89 @@ float peakToSecondPeakRatio(double bestValue, double secondValue)
     return clamp01(static_cast<float>(bestValue / secondValue));
 }
 
+
+// Estimate the common background displacement using forward/backward LK tracks.
+// Refuse a motion mask when the background cannot establish a consensus: raw
+// frame differences during camera motion would otherwise look like target motion.
+bool estimateBackgroundTranslation(const cv::Mat &previous, const cv::Mat &current,
+                                   const cv::Rect2f &target, cv::Point2f *shift)
+{
+    const double scale = std::min(1.0, 640.0 / std::max(previous.cols, previous.rows));
+    cv::Mat prevSmall, currSmall;
+    if (scale < 1.0) {
+        cv::resize(previous, prevSmall, cv::Size(), scale, scale, cv::INTER_AREA);
+        cv::resize(current, currSmall, prevSmall.size(), 0, 0, cv::INTER_AREA);
+    } else {
+        prevSmall = previous;
+        currSmall = current;
+    }
+    if (prevSmall.cols < 32 || prevSmall.rows < 32) return false;
+    cv::Mat featureMask(prevSmall.size(), CV_8UC1, cv::Scalar(255));
+    const float padding = std::max(8.0f, std::max(target.width, target.height) * 0.5f);
+    cv::Rect excluded(cvFloor((target.x - padding) * scale),
+                      cvFloor((target.y - padding) * scale),
+                      cvCeil((target.width + 2 * padding) * scale),
+                      cvCeil((target.height + 2 * padding) * scale));
+    excluded &= cv::Rect(0, 0, prevSmall.cols, prevSmall.rows);
+    if (!excluded.empty()) featureMask(excluded).setTo(0);
+    std::vector<cv::Point2f> points, forward, backward;
+    cv::goodFeaturesToTrack(prevSmall, points, 160, 0.01, 7.0, featureMask);
+    if (points.size() < 8) return false;
+    std::vector<uchar> statusForward, statusBackward;
+    std::vector<float> errorForward, errorBackward;
+    cv::calcOpticalFlowPyrLK(prevSmall, currSmall, points, forward,
+                             statusForward, errorForward);
+    cv::calcOpticalFlowPyrLK(currSmall, prevSmall, forward, backward,
+                             statusBackward, errorBackward);
+    std::vector<float> dx, dy;
+    std::vector<cv::Point2f> positions;
+    for (size_t i = 0; i < points.size(); ++i) {
+        if (!statusForward[i] || !statusBackward[i]
+                || cv::norm(points[i] - backward[i]) > 1.0
+                || !std::isfinite(forward[i].x) || !std::isfinite(forward[i].y)
+                || forward[i].x < 0 || forward[i].y < 0
+                || forward[i].x >= currSmall.cols || forward[i].y >= currSmall.rows
+                || excluded.contains(cv::Point(cvRound(forward[i].x), cvRound(forward[i].y)))) continue;
+        dx.push_back(forward[i].x - points[i].x);
+        dy.push_back(forward[i].y - points[i].y);
+        positions.push_back(points[i]);
+    }
+    if (dx.size() < 8) return false;
+    auto median = [](std::vector<float> values) {
+        const size_t middle = values.size() / 2;
+        std::nth_element(values.begin(), values.begin() + middle, values.end());
+        return values[middle];
+    };
+    const float mx = median(dx), my = median(dy);
+    if (std::hypot(mx, my) > 0.20 * std::min(prevSmall.cols, prevSmall.rows)) return false;
+    std::vector<float> inlierX, inlierY;
+    bool quadrants[4] = {false, false, false, false};
+    std::vector<float> quadrantX[4], quadrantY[4];
+    for (size_t i = 0; i < dx.size(); ++i) {
+        if (std::hypot(dx[i] - mx, dy[i] - my) > 1.5) continue;
+        inlierX.push_back(dx[i]);
+        inlierY.push_back(dy[i]);
+        const int q = (positions[i].x >= prevSmall.cols * 0.5f ? 1 : 0)
+                    + (positions[i].y >= prevSmall.rows * 0.5f ? 2 : 0);
+        quadrants[q] = true;
+        quadrantX[q].push_back(dx[i]);
+        quadrantY[q].push_back(dy[i]);
+    }
+    const int occupied = static_cast<int>(quadrants[0]) + static_cast<int>(quadrants[1])
+            + static_cast<int>(quadrants[2]) + static_cast<int>(quadrants[3]);
+    if (inlierX.size() < 8 || inlierX.size() < dx.size() * 0.65 || occupied < 3) return false;
+    // A spatially varying flow field indicates rotation, zoom or parallax;
+    // a single translation is then unsuitable even if its median is stable.
+    for (int q = 0; q < 4; ++q) {
+        if (quadrantX[q].size() >= 2
+                && std::hypot(median(quadrantX[q]) - mx,
+                              median(quadrantY[q]) - my) > 0.65) return false;
+    }
+    *shift = cv::Point2f(static_cast<float>(median(inlierX) / scale),
+                         static_cast<float>(median(inlierY) / scale));
+    return true;
+}
+
 } // namespace
 
 TargetTracker::TargetTracker()
@@ -236,6 +319,7 @@ void TargetTracker::reset()
     m_motionMask.release();
     m_motionUnionRect = cv::Rect();
     m_hasMotionMask = false;
+    m_backgroundMotionReliable = false;
     m_lastAcceptedCenter = cv::Point2f();
     m_hasLastAcceptedCenter = false;
     m_lastAcceptedAppearance = 0.0f;
@@ -1022,6 +1106,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                 && !usedMotionAssist
                 && !rapidCameraJump
                 && m_templateUpdateFreezeFrames == 0
+                && (!m_config.enableMotionGate || m_backgroundMotionReliable)
                 && best.confidence >= m_config.updateConfidence
                 && best.anchorConfirmation
                    >= m_config.updateAnchorConfirmation
@@ -1046,6 +1131,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
                 && !usedMotionAssist
                 && !rapidCameraJump
                 && m_templateUpdateFreezeFrames == 0
+                && (!m_config.enableMotionGate || m_backgroundMotionReliable)
                 && kcfResult.psr
                    >= static_cast<float>(m_config.kcf.updateMinPsr)
                 && kcfResult.anchorPsr
@@ -1065,6 +1151,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
         const bool kcfNeedsRebase = rapidCameraJump
                 || recoveryMotionConfirmed || motionRecentered;
         if (m_config.enableKcf && kcfNeedsRebase
+                && (!m_config.enableMotionGate || m_backgroundMotionReliable)
                 && m_kcfReinitCooldownFrames == 0) {
             m_kcfInitialized = m_kcf.initialize(
                         gray,
@@ -1108,6 +1195,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
             m_previousSearchRect = searchRect;
             m_lastTimestampNs = timestampNs;
             m_lastDt = dt;
+            result.backgroundMotionReliable = m_backgroundMotionReliable;
             return result;
         }
 
@@ -1141,6 +1229,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs)
     m_lastDt = dt;
     result.status = m_status;
     result.processTimeUs = static_cast<qint64>(timer.getTimeMicro());
+    result.backgroundMotionReliable = m_backgroundMotionReliable;
     return result;
 }
 
@@ -1475,6 +1564,7 @@ void TargetTracker::prepareMotionMask(const cv::Mat &gray,
     m_motionMask.release();
     m_motionUnionRect = cv::Rect();
     m_hasMotionMask = false;
+    m_backgroundMotionReliable = false;
 
     if (!m_config.enableMotionGate || m_previousGray.empty()
             || m_previousGray.size() != gray.size()) {
@@ -1493,12 +1583,37 @@ void TargetTracker::prepareMotionMask(const cv::Mat &gray,
         return;
     }
 
+    cv::Point2f backgroundShift;
+    const cv::Rect2f previousTarget = targetBoxAt(m_lastAcceptedCenter, m_targetSize);
+    if (m_config.enableBackgroundMotionCompensation
+            && (!m_hasLastAcceptedCenter
+                || !estimateBackgroundTranslation(m_previousGray, gray,
+                                                   previousTarget, &backgroundShift))) {
+        return; // No trustworthy camera-motion estimate: keep motion neutral.
+    }
+    // Map the previous image directly into the current ROI, leaving invalid
+    // border samples masked out so they cannot create false motion evidence.
+    const cv::Mat transform = (cv::Mat_<double>(2, 3)
+            << 1, 0, backgroundShift.x - unionRect.x,
+               0, 1, backgroundShift.y - unionRect.y);
+    cv::Mat aligned, valid;
+    cv::warpAffine(m_previousGray, aligned, transform, unionRect.size(),
+                   cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
+    cv::Mat sourceValid(m_previousGray.size(), CV_8UC1, cv::Scalar(255));
+    cv::warpAffine(sourceValid, valid, transform, unionRect.size(),
+                   cv::INTER_NEAREST, cv::BORDER_CONSTANT, cv::Scalar(0));
+    // Exclude samples affected by interpolation, Gaussian blur, the 9x9
+    // adaptive threshold window and dilation near an invalid image border.
+    cv::erode(valid, valid, cv::getStructuringElement(
+                  cv::MORPH_RECT, cv::Size(15, 15)));
+    if (cv::countNonZero(valid) < unionRect.area() * 0.8) return;
+    m_backgroundMotionReliable = true;
     cv::Mat difference;
-    cv::absdiff(m_previousGray(unionRect), gray(unionRect), difference);
+    cv::absdiff(aligned, gray(unionRect), difference);
     cv::GaussianBlur(difference, difference, cv::Size(3, 3), 0.0);
 
     double maximumDifference = 0.0;
-    cv::minMaxLoc(difference, nullptr, &maximumDifference);
+    cv::minMaxLoc(difference, nullptr, &maximumDifference, nullptr, nullptr, valid);
     if (maximumDifference < 6.0) {
         return;
     }
@@ -1513,6 +1628,7 @@ void TargetTracker::prepareMotionMask(const cv::Mat &gray,
     const cv::Mat kernel = cv::getStructuringElement(
                 cv::MORPH_RECT, cv::Size(3, 3));
     cv::dilate(m_motionMask, m_motionMask, kernel);
+    cv::bitwise_and(m_motionMask, valid, m_motionMask);
 
     if (cv::countNonZero(m_motionMask) < 4) {
         // 目标静止时局部帧差可以为空；此时运动项保持中性，

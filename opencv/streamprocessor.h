@@ -212,6 +212,11 @@ private:
     TrackingBoxDisplayFilter m_templateDisplayFilter;
     VlcVideoItem *m_lastProcessedSource = nullptr;
     quint64 m_lastProcessedFrameSerial = 0;
+    // Geometry under which the active template was initialized.
+    VlcVideoItem *m_trackingGeometrySource = nullptr;
+    cv::Size m_trackingSourceSize;
+    double m_trackingRotationDegrees = 0.0;
+    bool m_trackingGeometryValid = false;
     bool m_templateTrackingActive = false;
     bool m_templateTrackRequestPending = false;
     bool m_templatePassthroughAfterLost = false;

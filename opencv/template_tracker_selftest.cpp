@@ -741,6 +741,71 @@ void testKcfMaintainsTrackingThroughBackgroundPanAndGain()
             "KCF takes over when SSD anchor confirmation degrades");
 }
 
+void testBackgroundCompensationWithIndependentTargetMotion()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.enableBackgroundMotionCompensation = true;
+    tracker.setConfig(config);
+
+    const cv::Mat scene = texturedScene(480, 360, 0x7312);
+    const auto makeFrame = [&](int index, cv::Rect *target) {
+        const int panX = 3 * index;
+        const int panY = 2 * index;
+        // 相机与目标均运动：目标相对背景向右移动 5 像素/帧。
+        *target = cv::Rect(125 + 5 * index - panX,
+                           100 + index - panY, 24, 24);
+        cv::Mat frame = scene(cv::Rect(panX, panY, 320, 240)).clone();
+        drawSyntheticTarget(frame, *target);
+        return frame;
+    };
+
+    cv::Rect target;
+    cv::Mat first = makeFrame(0, &target);
+    require(tracker.initialize(first, cv::Rect2f(target), 0),
+            "independent motion initialization");
+    int reliableFrames = 0;
+    for (int index = 1; index <= 12; ++index) {
+        const cv::Mat frame = makeFrame(index, &target);
+        const TrackResult result = tracker.process(
+                    frame, static_cast<qint64>(index) * 33333333);
+        reliableFrames += result.backgroundMotionReliable ? 1 : 0;
+        require(result.status == TrackStatus::Tracking,
+                "independent target stays tracked during background pan");
+        require(centerError(result, target) <= 6.0f,
+                "compensated tracking follows the independently moving target");
+    }
+    require(reliableFrames >= 10,
+            "textured translated background yields reliable estimates");
+}
+
+void testUnreliableBackgroundMotionFallsBackSafely()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.enableBackgroundMotionCompensation = true;
+    tracker.setConfig(config);
+
+    const cv::Rect target(140, 100, 24, 24);
+    cv::Mat frame(240, 320, CV_8UC1, cv::Scalar(80));
+    drawSyntheticTarget(frame, target);
+    require(tracker.initialize(frame, cv::Rect2f(target), 0),
+            "textureless background initialization");
+    for (int index = 1; index <= 4; ++index) {
+        const TrackResult result = tracker.process(
+                    frame, static_cast<qint64>(index) * 33333333);
+        require(!result.backgroundMotionReliable,
+                "textureless background is not considered a reliable estimate");
+        require(std::fabs(result.motionSupport - 0.5f) < 0.01f,
+                "unreliable registration gives neutral motion support");
+        require(!result.templateUpdated,
+                "unreliable registration freezes appearance template updates");
+        require(result.status == TrackStatus::Tracking
+                && centerError(result, target) <= 3.0f,
+                "appearance tracking remains usable without background features");
+    }
+}
+
 void testKcfPredictionPriorSuppressesBackgroundDistractor()
 {
     const cv::Rect target(120, 90, 26, 22);
@@ -1117,6 +1182,8 @@ int main()
     testNormalMatchAbsoluteDisplacementGate();
     testKcfTranslationEstimate();
     testKcfMaintainsTrackingThroughBackgroundPanAndGain();
+    testBackgroundCompensationWithIndependentTargetMotion();
+    testUnreliableBackgroundMotionFallsBackSafely();
     testKcfPredictionPriorSuppressesBackgroundDistractor();
     testCoastingSearchScalesWithSelectionBox();
     testInvalidInitialization();
