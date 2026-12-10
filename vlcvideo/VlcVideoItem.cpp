@@ -223,13 +223,27 @@ public:
         const bool cpuFrameAvailable =
                 m_item->m_cpuConsumerActive.load() && m_item->m_readyIdx >= 0;
         // 切换视频源或结束跟踪时丢弃 CPU 帧，等待新帧期间使用实时纹理。
+#if 0 // 暂停框选时冻结画面
+        if (!m_item->m_displayFrozen && (m_item->m_needClearDisplay || !cpuFrameAvailable)) {
+#else
         if (m_item->m_needClearDisplay || !cpuFrameAvailable) {
+#endif
             m_frameCopy = QImage();
             m_textureDirty = false;
             m_frameDisplayOriented = false;
             m_item->m_needClearDisplay = false;
         }
 
+#if 0 // 暂停框选时冻结画面
+        if (m_item->m_displayFrozen) {
+            if (m_frameCopy.cacheKey() != m_item->m_selectionFrame.cacheKey()) {
+                m_frameCopy = m_item->m_selectionFrame;
+                m_frameDisplayOriented = m_item->m_selectionFrameOriented;
+                m_videoSize = m_frameCopy.size();
+                m_textureDirty = true;
+            }
+        } else
+#endif
         if (cpuFrameAvailable && m_item->m_frameUpdated) {
             // 未点击播放前：消费帧但不显示（StreamProcessor 仍可通过 grabFrame 获取）
             if (!m_item->m_playClicked) {
@@ -354,6 +368,16 @@ public:
             glBindTexture(GL_TEXTURE_2D, 0);
             glUseProgram(0);
         }
+
+#if 0 // 暂停保存框选冻结帧
+        {
+            QMutexLocker lock(&m_item->m_frameMutex);
+            if (!m_item->m_displayFrozen && !m_frameCopy.isNull() && srcTex) {
+                m_item->m_lastDisplayedFrame = m_frameCopy;
+                m_item->m_lastDisplayedFrameOriented = m_frameDisplayOriented;
+            }
+        }
+#endif
 
         // 重置 OpenGL 状态，避免干扰 Qt Quick 后续渲染
         m_item->window()->resetOpenGLState();
@@ -951,6 +975,9 @@ void VlcVideoItem::setCpuFrameConsumer(bool on)
         if (!on) {
             // 结束跟踪后，新一轮回读从空的原始帧与处理帧缓存开始。
             m_readyIdx = -1;
+#if 0 // 暂停框选冻结帧缓存
+            m_lastDisplayedFrame = QImage();
+#endif
             m_frameUpdated = false;
             m_processedFrame = QImage();
             m_hasProcessedFrame = false;
@@ -997,6 +1024,13 @@ void VlcVideoItem::setTargetSelectionMode(bool on)
         return;
 
     m_targetSelectionMode = on;
+#if 0 // 暂停框选时冻结画面
+    if (!on) {
+        QMutexLocker lock(&m_frameMutex);
+        m_displayFrozen = false;
+    }
+    if (!on) update();
+#endif
     if (!on && m_targetSelecting) {
         m_targetSelecting = false;
         emit targetSelectionChanged(0.0, 0.0, 0.0, 0.0, m_selectionView.data());
@@ -1057,6 +1091,16 @@ QImage VlcVideoItem::grabFrame(quint64 *frameSerial) const
     // 必须深拷贝，否则调用方持有的 QImage 会在下一帧渲染时被改写，产生撕裂帧
     return m_frameBuf[m_readyIdx].copy();
 }
+
+#if 0 // 暂停框选冻结帧接口
+QImage VlcVideoItem::selectionFrame(bool *displayOriented) const
+{
+    QMutexLocker lock(&m_frameMutex);
+    if (displayOriented)
+        *displayOriented = m_selectionFrameOriented;
+    return m_selectionFrame;
+}
+#endif
 
 void VlcVideoItem::submitProcessedFrame(const QImage &frame,
                                         bool displayOriented)
@@ -1710,6 +1754,21 @@ bool VlcVideoItem::beginTargetSelection(QQuickItem *view, qreal x, qreal y)
         return false;
     }
 
+#if 0 // 暂停框选时冻结画面
+    {
+        QMutexLocker lock(&m_frameMutex);
+        if (m_lastDisplayedFrame.isNull()) {
+            lock.unlock();
+            setTargetSelectionMode(false);
+            emit errorReadingPixel(QStringLiteral("视频画面尚未就绪，请重新框选"));
+            return false;
+        }
+        m_selectionFrame = m_lastDisplayedFrame;
+        m_selectionFrameOriented = m_lastDisplayedFrameOriented;
+        m_displayFrozen = true;
+    }
+    update();
+#endif
     m_selectionView = view;
     m_targetSelecting = true;
     m_selectionPressItem = QPointF(x, y);

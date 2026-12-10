@@ -590,7 +590,38 @@ void StreamProcessor::processFrame() {
                         center.y - m_templateRequestHeight * 0.5f,
                         static_cast<float>(m_templateRequestWidth),
                         static_cast<float>(m_templateRequestHeight));
-            if (!m_templateTracker.initialize(gray, selectedBox, timestampNs)) {
+            // 暂停使用冻结帧重定位，保留实现以便后续恢复。
+#if 0
+            bool selectionDisplayOriented = false;
+            QImage selectionImage = activeSource
+                    ? activeSource->selectionFrame(&selectionDisplayOriented)
+                    : QImage();
+            cv::Mat selectionGray;
+            if (!selectionImage.isNull()) {
+                selectionImage = selectionImage.convertToFormat(QImage::Format_RGBA8888);
+                cv::Mat rgba(selectionImage.height(), selectionImage.width(), CV_8UC4,
+                             selectionImage.bits(),
+                             static_cast<size_t>(selectionImage.bytesPerLine()));
+                cv::Mat selectionFrame;
+                cv::cvtColor(rgba, selectionFrame, cv::COLOR_RGBA2BGR);
+                if (!selectionDisplayOriented) {
+                    cv::flip(selectionFrame, selectionFrame, 0);
+                    selectionFrame = makeDisplayOrientedFrame(
+                                selectionFrame, displayRotationDegrees);
+                    if (!selectionFrame.empty()) {
+                        applyImageProcessing(selectionFrame);
+                    }
+                }
+                if (!selectionFrame.empty()) {
+                    cv::cvtColor(selectionFrame, selectionGray, cv::COLOR_BGR2GRAY);
+                }
+            }
+            const bool initialized = m_templateTracker.initializeFromSelection(
+                        selectionGray, gray, selectedBox, timestampNs);
+#else
+            const bool initialized = m_templateTracker.initialize(gray, selectedBox, timestampNs, frame);
+#endif
+            if (!initialized) {
                 m_templateTrackingActive = false;
                 result.status = TrackStatus::Lost;
                 result.confidence = 0.0f;
@@ -603,10 +634,10 @@ void StreamProcessor::processFrame() {
                 m_trackingSourceSize = sourceFrame.size();
                 m_trackingRotationDegrees = displayRotationDegrees;
                 m_trackingGeometryValid = true;
-                result = m_templateTracker.process(gray, timestampNs);
+                result = m_templateTracker.process(gray, timestampNs, frame);
             }
         } else {
-            result = m_templateTracker.process(gray, timestampNs);
+            result = m_templateTracker.process(gray, timestampNs, frame);
         }
 
         if (result.status == TrackStatus::Lost) {

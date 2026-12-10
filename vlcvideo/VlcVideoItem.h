@@ -94,6 +94,10 @@ public:
     /// 获取最新解码帧的深拷贝（线程安全，供外部消费者如 StreamProcessor 调用）
     /// frameSerial 可选，返回与图像在同一把锁下取得的 CPU 帧序号。
     QImage grabFrame(quint64 *frameSerial = nullptr) const;
+#if 0 // 暂停框选冻结帧接口
+    // Snapshot of the frame displayed at the beginning of the last selection.
+    QImage selectionFrame(bool *displayOriented = nullptr) const;
+#endif
 
     /// 提交处理后的帧用于渲染显示（线程安全，供 StreamProcessor 回传）。
     /// displayOriented=true 表示处理帧已经完成旋转和裁剪，渲染器不得重复应用
@@ -272,6 +276,13 @@ private:
     bool m_videoReady = false;   // 本次连接是否已判定成功（每次 releasePlayer 复位）
 
     // StreamProcessor 处理后回传的帧
+#if 0 // 暂停框选冻结帧缓存
+    QImage m_lastDisplayedFrame; // guarded by m_frameMutex
+    bool m_lastDisplayedFrameOriented = false;
+    QImage m_selectionFrame; // retained after release for the tracking worker
+    bool m_selectionFrameOriented = false;
+    bool m_displayFrozen = false;
+#endif
     QImage m_processedFrame;
     bool   m_hasProcessedFrame = false;
     bool   m_processedFrameDisplayOriented = false;

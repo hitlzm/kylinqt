@@ -908,6 +908,98 @@ void testCoastingSearchScalesWithSelectionBox()
             "coasting search range scales with the selection box size");
 }
 
+// A distant candidate must enter recovery confirmation, even when it moves
+// less than two pixels per frame or stops after emerging from an occlusion.
+void testSlowAndStationaryDistantRecovery()
+{
+    for (bool motionGate : {false, true}) {
+    for (int step : {0, 1, 5}) {
+        TargetTracker tracker;
+        TrackConfig config;
+        config.enableMotionGate = motionGate;
+        config.motionAssistIntervalFrames = 1;
+        config.enableKcf = false;
+        config.maxCoastFrames = 20;
+        tracker.setConfig(config);
+        const cv::Mat background = texturedScene(320, 240, 0x2867);
+        cv::Rect target(65, 95, 24, 24);
+        cv::Mat first = background.clone();
+        drawSyntheticTarget(first, target);
+        require(tracker.initialize(first, cv::Rect2f(target), 1),
+                "distant recovery initialization");
+        qint64 timestamp = 1;
+        for (int i = 0; i < 3; ++i) {
+            timestamp += 33333333;
+            const TrackResult missing = tracker.process(background, timestamp);
+            require(missing.status == TrackStatus::Coasting,
+                    "distant recovery target is actually missing");
+        }
+        target.x += 60;
+        bool rejectedFirst = false;
+        bool recovered = false;
+        for (int i = 0; i < 8; ++i) {
+            cv::Mat frame = background.clone();
+            drawSyntheticTarget(frame, target);
+            timestamp += 33333333;
+            const TrackResult result = tracker.process(frame, timestamp);
+            if (i == 0) {
+                rejectedFirst = result.recoveryJumpRejected
+                        && result.status == TrackStatus::Coasting;
+            }
+            if (result.status == TrackStatus::Tracking
+                    && centerError(result, target) <= 8.0f) {
+                recovered = true;
+                break;
+            }
+            target.x += step;
+        }
+        require(rejectedFirst,
+                "first distant observation waits for confirmation");
+        if (!recovered) std::cerr << "distant recovery step=" << step << '\n';
+        require(recovered,
+                "distant candidate with sustained identity is reacquired");
+    }
+    }
+}
+
+void testDistantRecoveryDoesNotAcceptIsolatedOrDifferentTarget()
+{
+    for (bool differentTarget : {false, true}) {
+        TargetTracker tracker;
+        TrackConfig config;
+        config.enableMotionGate = false;
+        config.enableKcf = false;
+        config.maxCoastFrames = 20;
+        tracker.setConfig(config);
+        const cv::Mat background = texturedScene(320, 240, 0x2867);
+        const cv::Rect initial(65, 95, 24, 24);
+        const cv::Rect distant(125, 95, 24, 24);
+        cv::Mat first = background.clone();
+        drawSyntheticTarget(first, initial);
+        require(tracker.initialize(first, cv::Rect2f(initial), 1),
+                "distant false candidate initialization");
+        qint64 timestamp = 1;
+        for (int i = 0; i < 3; ++i) {
+            timestamp += 33333333;
+            require(tracker.process(background, timestamp).status == TrackStatus::Coasting,
+                    "distant false candidate starts after loss");
+        }
+        for (int i = 0; i < 6; ++i) {
+            cv::Mat frame = background.clone();
+            if (differentTarget) {
+                cv::rectangle(frame, distant, cv::Scalar(15), cv::FILLED);
+            } else if (i == 0) {
+                drawSyntheticTarget(frame, distant);
+            }
+            timestamp += 33333333;
+            const TrackResult result = tracker.process(frame, timestamp);
+            require(result.status != TrackStatus::Tracking
+                    || centerError(result, distant) > 8.0f,
+                    "isolated or different distant candidate is not acquired");
+        }
+    }
+}
+
 void testTrackingBoxDisplayFilter()
 {
     TrackingBoxDisplayFilter filter;
@@ -1153,6 +1245,91 @@ void testNormalMatchAbsoluteDisplacementGate()
             "normal large jump does not move directly to the candidate");
 }
 
+#if 0 // 冻结帧重定位停用时不执行此测试
+void testSelectionReacquisition()
+{
+    const cv::Rect selected(80, 80, 24, 20);
+    cv::Mat frozen(200, 260, CV_8UC1, cv::Scalar(70));
+    cv::Mat patch(selected.size(), CV_8UC1);
+    cv::RNG rng(0x6217);
+    rng.fill(patch, cv::RNG::UNIFORM, 20, 235);
+    patch.copyTo(frozen(selected));
+
+    auto currentFrame = [&](const cv::Rect &location, bool present) {
+        cv::Mat frame(frozen.size(), frozen.type(), cv::Scalar(70));
+        if (present)
+            patch.copyTo(frame(location));
+        return frame;
+    };
+
+    const cv::Rect moved(120, 108, selected.width, selected.height);
+    TargetTracker found;
+    const cv::Mat movedFrame = currentFrame(moved, true);
+    require(found.initializeFromSelection(frozen, movedFrame, selected, 0),
+            "selection reacquires target moved within five-box search region");
+    const TrackResult result = found.process(movedFrame, 33333333);
+    require(result.status == TrackStatus::Tracking && centerError(result, moved) <= 3.0f,
+            "tracker starts at the reacquired position on the current frame");
+
+    TargetTracker outside;
+    const cv::Rect far(150, 80, selected.width, selected.height);
+    require(!outside.initializeFromSelection(frozen, currentFrame(far, true), selected, 0),
+            "selection cannot acquire target outside the five-box search region");
+
+    TargetTracker missing;
+    require(!missing.initializeFromSelection(frozen, currentFrame(selected, false), selected, 0),
+            "selection reports failure when target is absent");
+
+    cv::Mat ambiguous = currentFrame(moved, true);
+    const cv::Rect duplicate(60, 50, selected.width, selected.height);
+    patch.copyTo(ambiguous(duplicate));
+    TargetTracker ambiguousTracker;
+    require(!ambiguousTracker.initializeFromSelection(frozen, ambiguous, selected, 0),
+            "selection rejects two equally plausible targets");
+
+    const cv::Rect edgeSelection(2, 3, selected.width, selected.height);
+    cv::Mat edgeFrozen(frozen.size(), frozen.type(), cv::Scalar(70));
+    patch.copyTo(edgeFrozen(edgeSelection));
+    const cv::Rect edgeMoved(28, 22, selected.width, selected.height);
+    TargetTracker edge;
+    require(edge.initializeFromSelection(edgeFrozen, currentFrame(edgeMoved, true), edgeSelection, 0),
+            "selection reacquires near image edge with clipped search region");
+}
+
+#endif
+
+void testOptionalColorFrame()
+{
+    const cv::Rect target(90, 80, 24, 20);
+    const cv::Mat gray = syntheticFrame(target, 0, true);
+    cv::Mat color;
+    cv::cvtColor(gray, color, cv::COLOR_GRAY2BGR);
+    TargetTracker baseline, colored, invalid;
+    require(baseline.initialize(gray, target, 0), "gray initialization succeeds");
+    require(colored.initialize(gray, target, 0, color), "color initialization succeeds");
+    require(colored.hasColorAnchor(), "valid color frame creates an anchor");
+    const cv::Mat wrongSize(20, 20, CV_8UC3, cv::Scalar());
+    require(invalid.initialize(gray, target, 0, wrongSize), "invalid color falls back to gray");
+    require(!invalid.hasColorAnchor(), "invalid color creates no anchor");
+    const TrackResult a = baseline.process(gray, 33333333);
+    const TrackResult b = colored.process(gray, 33333333, color);
+    const TrackResult c = invalid.process(gray, 33333333, wrongSize);
+    require(!a.colorFrameAvailable && b.colorFrameAvailable && !c.colorFrameAvailable,
+            "color availability reflects each frame");
+    require(a.status == b.status && a.status == c.status
+            && cv::norm(a.center - b.center) < 1e-4
+            && cv::norm(a.center - c.center) < 1e-4
+            && std::fabs(a.confidence - b.confidence) < 1e-5
+            && std::fabs(a.confidence - c.confidence) < 1e-5,
+            "optional color does not change gray tracking");
+    require(!colored.process(gray, 66666666, gray).colorFrameAvailable,
+            "wrong color type falls back on the next frame");
+    require(!colored.process(gray, 99999999).colorFrameAvailable,
+            "gray-only call does not reuse previous color availability");
+    colored.reset();
+    require(!colored.hasColorAnchor(), "reset clears color anchor");
+}
+
 void testInvalidInitialization()
 {
     TargetTracker tracker;
@@ -1167,6 +1344,8 @@ void testInvalidInitialization()
 
 int main()
 {
+    testSlowAndStationaryDistantRecovery();
+    testDistantRecoveryDoesNotAcceptIsolatedOrDifferentTarget();
     testMovingTarget();
     testFastTargetStartupRecovery();
     testStationaryTarget();
@@ -1186,6 +1365,8 @@ int main()
     testUnreliableBackgroundMotionFallsBackSafely();
     testKcfPredictionPriorSuppressesBackgroundDistractor();
     testCoastingSearchScalesWithSelectionBox();
+    // testSelectionReacquisition(); // 冻结帧重定位暂时停用
+    testOptionalColorFrame();
     testInvalidInitialization();
     std::cout << "template_tracker_selftest: PASS\n";
     return 0;

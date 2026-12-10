@@ -51,7 +51,8 @@ Rectangle {
     property real _lastVideoFrameAt: 0
     readonly property int _streamStallTimeoutMs: 3000
 
-    // 拖框只用显示坐标，继续直接显示实时 GPU 纹理。松手后才为模板跟踪回读。
+    // 暂停使用框选冻结画面方案；保留原设置供日后恢复。
+    // readonly property bool cpuFrameConsumer: _templateTrackingStarted || templateSelectionArmed
     readonly property bool cpuFrameConsumer: _templateTrackingStarted
     onCpuFrameConsumerChanged: videoPlayer.setCpuFrameConsumer(cpuFrameConsumer)
     onStreamConnectedChanged: {

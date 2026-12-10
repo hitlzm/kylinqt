@@ -97,6 +97,7 @@ struct TrackResult
     float peakUniqueness = 0.0f;            // 匹配峰的唯一性，范围 0～1，越大表示最优匹配越突出。
     qint64 frameTimestampNs = 0;            // 调用方传入的本帧时间戳（纳秒）。
     qint64 processTimeUs = 0;               // 本次 process() 调用的耗时（微秒）。
+    bool colorFrameAvailable = false;        // 本帧提供了与灰度图同尺寸的 CV_8UC3 图像。
 
     bool backgroundMotionReliable = false; // 本帧帧差具备可靠配准；启用运动门控且关闭补偿时为 true。
     bool templateUpdated = false;           // 本帧是否更新了当前模板。
@@ -128,7 +129,8 @@ Q_DECLARE_METATYPE(TrackResult)
  *   7. 高置信度时修正 Kalman 并按门控更新当前模板。
  *
  * initialize() 和 process() 都在调用方的工作线程中执行，本类不创建线程。
- * 输入图像必须为 CV_8UC1；非灰度输入会在 initialize() 中拒绝。
+ * 灰度图必须为 CV_8UC1；可选 BGR 图必须为同帧、同方向、同尺寸的 CV_8UC3。
+ * BGR 不符合条件时回退到灰度跟踪；当前阶段不将颜色用于跟踪评分。
  */
 class TargetTracker
 {
@@ -138,8 +140,23 @@ public:
     bool initialize(const cv::Mat &gray,
                     const cv::Rect2f &selectedBox,
                     qint64 timestampNs);
+    bool initialize(const cv::Mat &gray,
+                    const cv::Rect2f &selectedBox,
+                    qint64 timestampNs,
+                    const cv::Mat &bgr);
+#if 0 // 暂停使用框选冻结帧重定位
+    // Relocate the selected appearance in the latest frame before tracking.
+    bool initializeFromSelection(const cv::Mat &selectionGray,
+                                 const cv::Mat &currentGray,
+                                 const cv::Rect2f &selectedBox,
+                                 qint64 timestampNs);
+#endif
     TrackResult process(const cv::Mat &gray, qint64 timestampNs);
+    TrackResult process(const cv::Mat &gray, qint64 timestampNs,
+                        const cv::Mat &bgr);
     void reset();
+
+    bool hasColorAnchor() const { return !m_anchorBgr.empty(); }
 
     bool isInitialized() const
     {
@@ -246,6 +263,7 @@ private:
 
     cv::Mat m_anchorTemplate;
     cv::Mat m_currentTemplate;
+    cv::Mat m_anchorBgr; // 初始化时目标选框的独立副本，供后续颜色特征使用。
     cv::Mat m_previousGray;
 
     cv::Rect2f m_selectedBox;
@@ -261,9 +279,11 @@ private:
     float m_lastAcceptedAppearance = 0.0f;
     float m_lastAcceptedMotionSupport = 0.5f;
     cv::Point2f m_pendingRecoveryDirection;
-    cv::Point2f m_pendingRecoveryCenter;
+    cv::Point2f m_pendingRecoveryCenter;      // 首个候选，用于累计位移和方向确认。
+    cv::Point2f m_pendingRecoveryLastCenter;  // 上一帧候选，用于空间连续性检查。
     qint64 m_pendingRecoveryTimestampNs = 0;
     int m_pendingRecoveryFrames = 0;
+    int m_pendingStrongRecoveryFrames = 0;
 
     qint64 m_lastTimestampNs = 0;
     float m_lastDt = 1.0f / 30.0f;
