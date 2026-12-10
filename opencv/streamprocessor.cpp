@@ -408,23 +408,18 @@ void StreamProcessor::drawTemplateTrack(cv::Mat &frame,
     }
 
     cv::Scalar color;
-    const char *state = "TRACK";
     switch (result.status) {
     case TrackStatus::Tracking:
         color = cv::Scalar(0, 220, 0);
-        state = "TRACK";
         break;
     case TrackStatus::Coasting:
         color = cv::Scalar(0, 180, 255);
-        state = "COAST";
         break;
     case TrackStatus::Lost:
         color = cv::Scalar(0, 0, 255);
-        state = "LOST";
         break;
     default:
         color = cv::Scalar(200, 200, 200);
-        state = "INIT";
         break;
     }
 
@@ -441,13 +436,8 @@ void StreamProcessor::drawTemplateTrack(cv::Mat &frame,
         }
     }
 
-    QString labelText = QStringLiteral("%1 %2%")
-            .arg(QString::fromLatin1(state))
-            .arg(cvRound(result.confidence * 100.0f));
-    const std::string label = labelText.toStdString();
-    cv::putText(frame, label, cv::Point(8, 22),
-                cv::FONT_HERSHEY_SIMPLEX, 0.55,
-                color, 1, cv::LINE_AA);
+    // 中文状态由两个视图的 TrackingStatusOverlay 统一显示，避免文字
+    // 随 bottom-up 视频纹理倒置，也避免 cv::putText 无法绘制中文字形。
 }
 
 void StreamProcessor::publishTemplateTrack(const TrackResult &result,
@@ -633,11 +623,6 @@ void StreamProcessor::processFrame() {
                      << "size" << cvRound(result.box.width)
                      << "x" << cvRound(result.box.height);
         }
-    } else if (m_templatePassthroughAfterLost) {
-        const std::string lostLabel = "TARGET LOST - SELECT TARGET AGAIN";
-        cv::putText(frame, lostLabel, cv::Point(8, 22),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.50,
-                    cv::Scalar(0, 0, 255), 1, cv::LINE_AA);
     }
 
     // YOLO 检测及其像素卡尔曼外引导分支已停用。CCD 外引导只采用

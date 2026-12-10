@@ -10,6 +10,9 @@ Item {
     property string titleText: "放大"
     property bool overlayActive: false
     property real sizeScale: 1.0
+    readonly property bool selectionMode: frameSource !== null
+                                         && frameSource.targetSelectionMode
+    property rect selectionRect: Qt.rect(0, 0, 0, 0)
 
     width: parent ? Math.max(320, parent.width * 0.40 * sizeScale) : 800
     height: parent ? Math.max(240, parent.height * 0.40 * sizeScale) : 500
@@ -39,16 +42,37 @@ Item {
         y = Math.max(0, Math.min(y, parent.height - height))
     }
 
+    function cancelSelectionGesture() {
+        if (interactionArea) {
+            if (interactionArea.selectionGesture && frameSource)
+                frameSource.cancelTargetSelection()
+            interactionArea.selectionGesture = false
+        }
+        selectionRect = Qt.rect(0, 0, 0, 0)
+    }
+
     onVisibleChanged: {
         if (visible) {
             activate()
             ensureWithinBounds()
             videoFrame.update()
+        } else {
+            cancelSelectionGesture()
         }
     }
 
-    onWidthChanged: ensureWithinBounds()
-    onHeightChanged: ensureWithinBounds()
+    onWidthChanged: {
+        cancelSelectionGesture()
+        ensureWithinBounds()
+    }
+    onHeightChanged: {
+        cancelSelectionGesture()
+        ensureWithinBounds()
+    }
+    onSelectionModeChanged: {
+        if (!selectionMode)
+            selectionRect = Qt.rect(0, 0, 0, 0)
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -65,19 +89,65 @@ Item {
         zoomFactor: 1.0
     }
 
-    // 标题只用于区分视频来源，整个画面区域均可按住拖动。
+    Rectangle {
+        x: overlay.selectionRect.x
+        y: overlay.selectionRect.y
+        width: overlay.selectionRect.width
+        height: overlay.selectionRect.height
+        visible: overlay.selectionMode && width > 0 && height > 0
+        color: "transparent"
+        border.color: "#00E676"
+        border.width: 2
+        antialiasing: true
+    }
+
+    // 框选时左键交给视频源，平时左键移动放大窗；右键统一取消框选/跟踪。
     MouseArea {
+        id: interactionArea
+        property bool selectionGesture: false
+        property bool moveGesture: false
         anchors.fill: parent
-        cursorShape: Qt.SizeAllCursor
-        acceptedButtons: Qt.LeftButton
-        drag.target: overlay
+        cursorShape: overlay.selectionMode ? Qt.CrossCursor : Qt.SizeAllCursor
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        drag.target: moveGesture && !overlay.selectionMode ? overlay : null
         drag.axis: Drag.XAndYAxis
         drag.minimumX: 0
         drag.maximumX: Math.max(0, overlay.parent.width - overlay.width)
         drag.minimumY: 0
         drag.maximumY: Math.max(0, overlay.parent.height - overlay.height)
-        onPressed: overlay.activate()
+        onPressed: {
+            overlay.activate()
+            moveGesture = mouse.button === Qt.LeftButton && !overlay.selectionMode
+            if (mouse.button === Qt.RightButton) {
+                if (overlay.frameSource && overlay.frameSource.targetSelectionSupported)
+                    overlay.frameSource.cancelTargetSelection()
+                return
+            }
+            selectionGesture = overlay.selectionMode
+            if (selectionGesture)
+                overlay.frameSource.beginTargetSelection(videoFrame, mouse.x, mouse.y)
+        }
+        onPositionChanged: {
+            if (selectionGesture && overlay.frameSource)
+                overlay.frameSource.updateTargetSelection(videoFrame, mouse.x, mouse.y)
+        }
+        onReleased: {
+            if (mouse.button === Qt.LeftButton) {
+                if (selectionGesture && overlay.frameSource)
+                    overlay.frameSource.completeTargetSelection(videoFrame, mouse.x, mouse.y)
+                selectionGesture = false
+                moveGesture = false
+            }
+        }
+        onCanceled: {
+            overlay.cancelSelectionGesture()
+            moveGesture = false
+        }
         onWheel: {
+            if (overlay.selectionMode || selectionGesture) {
+                wheel.accepted = true
+                return
+            }
             if (!overlay.parent || wheel.angleDelta.y === 0)
                 return
 
@@ -145,6 +215,13 @@ Item {
         }
     }
 
+    TrackingStatusOverlay {
+        videoSource: overlay.frameSource
+        fontPixelSize: 14
+        anchors.margins: 8
+        z: 10
+    }
+
     // 只在视频真正渲染出新帧时重绘，不再以固定 60 Hz 空跑。
     Connections {
         target: overlay.frameSource
@@ -153,6 +230,10 @@ Item {
                 videoFrame.update()
         }
         onStopped: overlay.visible = false
+        onTargetSelectionChanged: {
+            if (view === videoFrame)
+                overlay.selectionRect = Qt.rect(x, y, width, height)
+        }
     }
 
     Connections {

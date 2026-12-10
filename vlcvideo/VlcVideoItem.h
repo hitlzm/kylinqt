@@ -6,6 +6,7 @@
 #include <QMutex>
 #include <QColor>
 #include <QPointF>
+#include <QPointer>
 #include <QSize>
 #include <QVariantMap>
 #include <atomic>
@@ -86,6 +87,7 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseUngrabEvent() override;
 
 public:
     // ── StreamProcessor 接口 ──────────────────────────────
@@ -142,6 +144,12 @@ public:
     void setTargetSelectionMode(bool on);
     bool targetSelectionSupported() const;
 
+    // 小窗与共享全帧的放大窗使用同一框选会话；坐标属于发起拖动的视图。
+    Q_INVOKABLE bool beginTargetSelection(QQuickItem *view, qreal x, qreal y);
+    Q_INVOKABLE void updateTargetSelection(QQuickItem *view, qreal x, qreal y);
+    Q_INVOKABLE void completeTargetSelection(QQuickItem *view, qreal x, qreal y);
+    Q_INVOKABLE void cancelTargetSelection();
+
     // ── 视频接收侧延迟探针（测试用，默认关闭）──────────────
     /// 等价于环境变量 KYLIN_LATPROBE=1；打开后无需重启即可持续测量
     Q_INVOKABLE void setLatencyProbeEnabled(bool on);
@@ -188,7 +196,9 @@ signals:
     /// 点击到视频画面内时发出，携带帧坐标，请求图像导引头发送偏差像素
     void reqDeviationToImg(int frameX, int frameY);
     /// 框选过程中发出控件坐标，供 QML 显示拖拽矩形。
-    void targetSelectionChanged(qreal x, qreal y, qreal width, qreal height);
+    void targetSelectionChanged(qreal x, qreal y, qreal width, qreal height,
+                                QQuickItem *view);
+    void targetSelectionCanceled();
     /// 框选完成，携带图像处理坐标系中的整数目标框。
     void targetSelectionCompleted(int x, int y, int width, int height);
     void errorReadingPixel(QString message);
@@ -211,7 +221,7 @@ private:
     void ensureMpvCreated();
     void refreshDisplayRotation();
     static bool readCcdRotationEnvironmentDefault();
-    bool mapItemPointToFrame(qreal itemX, qreal itemY,
+    bool mapItemPointToFrame(QQuickItem *view, qreal itemX, qreal itemY,
                              int *frameX, int *frameY) const;
     void emitTargetSelectionRect();
 
@@ -273,6 +283,7 @@ private:
     qreal m_displayRotationDegrees = 0.0;
     bool m_targetSelectionMode = false;
     bool m_targetSelecting = false;
+    QPointer<QQuickItem> m_selectionView;
     QPointF m_selectionPressItem;
     QPointF m_selectionCurrentItem;
 

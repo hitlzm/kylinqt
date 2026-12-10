@@ -742,7 +742,7 @@ static void onMpvLog(void * /*data*/,
 VlcVideoItem::VlcVideoItem(QQuickItem *parent)
     : QQuickFramebufferObject(parent)
 {
-    setAcceptedMouseButtons(Qt::LeftButton);
+    setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
 
     // 视频接收侧延迟探针：默认关闭，关闭时不抓包、不查询 mpv、零开销。
     // 打开方式：环境变量 KYLIN_LATPROBE=1，或调用 m_latencyProbe->setEnabled(true)。
@@ -998,7 +998,8 @@ void VlcVideoItem::setTargetSelectionMode(bool on)
     m_targetSelectionMode = on;
     if (!on && m_targetSelecting) {
         m_targetSelecting = false;
-        emit targetSelectionChanged(0.0, 0.0, 0.0, 0.0);
+        emit targetSelectionChanged(0.0, 0.0, 0.0, 0.0, m_selectionView.data());
+        m_selectionView.clear();
     }
     emit targetSelectionModeChanged();
 }
@@ -1640,23 +1641,14 @@ void VlcVideoItem::processMpvEvents()
 
 void VlcVideoItem::mousePressEvent(QMouseEvent *event)
 {
+    if (event->button() == Qt::RightButton && targetSelectionSupported()) {
+        cancelTargetSelection();
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton) {
         if (m_targetSelectionMode && targetSelectionSupported()) {
-            int frameX = 0;
-            int frameY = 0;
-            if (!mapItemPointToFrame(event->localPos().x(),
-                                     event->localPos().y(),
-                                     &frameX, &frameY)) {
-                emit errorReadingPixel(
-                            QStringLiteral("框选起点不在视频画面内"));
-                event->accept();
-                return;
-            }
-
-            m_targetSelecting = true;
-            m_selectionPressItem = event->localPos();
-            m_selectionCurrentItem = event->localPos();
-            emitTargetSelectionRect();
+            beginTargetSelection(this, event->localPos().x(), event->localPos().y());
             event->accept();
             return;
         }
@@ -1673,9 +1665,8 @@ void VlcVideoItem::mousePressEvent(QMouseEvent *event)
 
 void VlcVideoItem::mouseMoveEvent(QMouseEvent *event)
 {
-    if (m_targetSelecting) {
-        m_selectionCurrentItem = event->localPos();
-        emitTargetSelectionRect();
+    if (m_targetSelecting && m_selectionView == this) {
+        updateTargetSelection(this, event->localPos().x(), event->localPos().y());
         event->accept();
         return;
     }
@@ -1684,62 +1675,111 @@ void VlcVideoItem::mouseMoveEvent(QMouseEvent *event)
 
 void VlcVideoItem::mouseReleaseEvent(QMouseEvent *event)
 {
-    if (m_targetSelecting && event->button() == Qt::LeftButton) {
-        m_selectionCurrentItem = event->localPos();
-
-        const qreal left = std::min(m_selectionPressItem.x(),
-                                    m_selectionCurrentItem.x());
-        const qreal top = std::min(m_selectionPressItem.y(),
-                                   m_selectionCurrentItem.y());
-        const qreal right = std::max(m_selectionPressItem.x(),
-                                     m_selectionCurrentItem.x());
-        const qreal bottom = std::max(m_selectionPressItem.y(),
-                                      m_selectionCurrentItem.y());
-
-        const QPointF corners[] = {
-            QPointF(left, top),
-            QPointF(right, top),
-            QPointF(right, bottom),
-            QPointF(left, bottom)
-        };
-
-        int minX = std::numeric_limits<int>::max();
-        int minY = std::numeric_limits<int>::max();
-        int maxX = std::numeric_limits<int>::min();
-        int maxY = std::numeric_limits<int>::min();
-        bool mapped = true;
-        for (const QPointF &corner : corners) {
-            int frameX = 0;
-            int frameY = 0;
-            if (!mapItemPointToFrame(corner.x(), corner.y(),
-                                     &frameX, &frameY)) {
-                mapped = false;
-                break;
-            }
-            minX = std::min(minX, frameX);
-            minY = std::min(minY, frameY);
-            maxX = std::max(maxX, frameX);
-            maxY = std::max(maxY, frameY);
-        }
-
-        m_targetSelecting = false;
-        setTargetSelectionMode(false);
-
-        const int boxWidth = mapped ? maxX - minX + 1 : 0;
-        const int boxHeight = mapped ? maxY - minY + 1 : 0;
-        if (!mapped || boxWidth < 8 || boxHeight < 8) {
-            emit targetSelectionChanged(0.0, 0.0, 0.0, 0.0);
-            emit errorReadingPixel(
-                        QStringLiteral("框选范围过小或超出视频画面，请重新框选"));
-        } else {
-            emit targetSelectionChanged(0.0, 0.0, 0.0, 0.0);
-            emit targetSelectionCompleted(minX, minY, boxWidth, boxHeight);
-        }
+    if (m_targetSelecting && m_selectionView == this
+            && event->button() == Qt::LeftButton) {
+        completeTargetSelection(this, event->localPos().x(), event->localPos().y());
         event->accept();
         return;
     }
 
     QQuickFramebufferObject::mouseReleaseEvent(event);
+}
+
+void VlcVideoItem::mouseUngrabEvent()
+{
+    if (m_targetSelecting && m_selectionView == this)
+        cancelTargetSelection();
+    QQuickFramebufferObject::mouseUngrabEvent();
+}
+
+bool VlcVideoItem::beginTargetSelection(QQuickItem *view, qreal x, qreal y)
+{
+    if (!view || !m_targetSelectionMode || !targetSelectionSupported()
+            || (m_targetSelecting && m_selectionView)) {
+        return false;
+    }
+
+    int frameX = 0;
+    int frameY = 0;
+    if (!mapItemPointToFrame(view, x, y, &frameX, &frameY)) {
+        setTargetSelectionMode(false);
+        emit errorReadingPixel(QStringLiteral("框选起点不在视频画面内"));
+        return false;
+    }
+
+    m_selectionView = view;
+    m_targetSelecting = true;
+    m_selectionPressItem = QPointF(x, y);
+    m_selectionCurrentItem = m_selectionPressItem;
+    emitTargetSelectionRect();
+    return true;
+}
+
+void VlcVideoItem::updateTargetSelection(QQuickItem *view, qreal x, qreal y)
+{
+    if (!m_targetSelecting || !view || m_selectionView != view)
+        return;
+    m_selectionCurrentItem = QPointF(x, y);
+    emitTargetSelectionRect();
+}
+
+void VlcVideoItem::cancelTargetSelection()
+{
+    setTargetSelectionMode(false);
+    emit targetSelectionCanceled();
+}
+
+void VlcVideoItem::completeTargetSelection(QQuickItem *view, qreal x, qreal y)
+{
+    if (!m_targetSelecting || !view || m_selectionView != view)
+        return;
+    m_selectionCurrentItem = QPointF(x, y);
+
+    const qreal left = std::min(m_selectionPressItem.x(),
+                                m_selectionCurrentItem.x());
+    const qreal top = std::min(m_selectionPressItem.y(),
+                               m_selectionCurrentItem.y());
+    const qreal right = std::max(m_selectionPressItem.x(),
+                                 m_selectionCurrentItem.x());
+    const qreal bottom = std::max(m_selectionPressItem.y(),
+                                  m_selectionCurrentItem.y());
+
+    const QPointF corners[] = {
+        QPointF(left, top),
+        QPointF(right, top),
+        QPointF(right, bottom),
+        QPointF(left, bottom)
+    };
+
+    int minX = std::numeric_limits<int>::max();
+    int minY = std::numeric_limits<int>::max();
+    int maxX = std::numeric_limits<int>::min();
+    int maxY = std::numeric_limits<int>::min();
+    bool mapped = true;
+    for (const QPointF &corner : corners) {
+        int frameX = 0;
+        int frameY = 0;
+        if (!mapItemPointToFrame(view, corner.x(), corner.y(),
+                                 &frameX, &frameY)) {
+            mapped = false;
+            break;
+        }
+        minX = std::min(minX, frameX);
+        minY = std::min(minY, frameY);
+        maxX = std::max(maxX, frameX);
+        maxY = std::max(maxY, frameY);
+    }
+
+    setTargetSelectionMode(false);
+
+    const int boxWidth = mapped ? maxX - minX + 1 : 0;
+    const int boxHeight = mapped ? maxY - minY + 1 : 0;
+    if (!mapped || boxWidth < 8 || boxHeight < 8) {
+        emit errorReadingPixel(
+                    QStringLiteral("框选范围过小或超出视频画面，请重新框选"));
+    } else {
+        emit targetSelectionCompleted(minX, minY, boxWidth, boxHeight);
+    }
 }
 
 void VlcVideoItem::emitTargetSelectionRect()
@@ -1752,15 +1792,16 @@ void VlcVideoItem::emitTargetSelectionRect()
                                   - m_selectionPressItem.x());
     const qreal height = std::fabs(m_selectionCurrentItem.y()
                                    - m_selectionPressItem.y());
-    emit targetSelectionChanged(x, y, width, height);
+    emit targetSelectionChanged(x, y, width, height, m_selectionView.data());
 }
 
-bool VlcVideoItem::mapItemPointToFrame(qreal itemX,
+bool VlcVideoItem::mapItemPointToFrame(QQuickItem *view,
+                                      qreal itemX,
                                       qreal itemY,
                                       int *frameX,
                                       int *frameY) const
 {
-    if (!frameX || !frameY)
+    if (!view || !frameX || !frameY)
         return false;
 
     int sourceWidth = 0;
@@ -1771,7 +1812,7 @@ bool VlcVideoItem::mapItemPointToFrame(qreal itemX,
         sourceHeight = static_cast<int>(m_height);
     }
     if (sourceWidth <= 0 || sourceHeight <= 0
-            || width() <= 0.0 || height() <= 0.0) {
+            || view->width() <= 0.0 || view->height() <= 0.0) {
         return false;
     }
 
@@ -1781,12 +1822,12 @@ bool VlcVideoItem::mapItemPointToFrame(qreal itemX,
     if (geometry.isEmpty())
         return false;
 
-    const qreal scale = std::min(width() / geometry.cropWidth,
-                                 height() / geometry.cropHeight);
+    const qreal scale = std::min(view->width() / geometry.cropWidth,
+                                 view->height() / geometry.cropHeight);
     const qreal displayWidth = geometry.cropWidth * scale;
     const qreal displayHeight = geometry.cropHeight * scale;
-    const qreal offsetX = (width() - displayWidth) * 0.5;
-    const qreal offsetY = (height() - displayHeight) * 0.5;
+    const qreal offsetX = (view->width() - displayWidth) * 0.5;
+    const qreal offsetY = (view->height() - displayHeight) * 0.5;
     if (itemX < offsetX || itemX > offsetX + displayWidth
             || itemY < offsetY || itemY > offsetY + displayHeight) {
         return false;

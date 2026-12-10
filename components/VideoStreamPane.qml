@@ -19,7 +19,7 @@ Rectangle {
     property string playerObjectName: ""
     property bool magnifierVisible: false
     property bool showHeader: true
-    property bool templateSelectionArmed: false
+    property alias templateSelectionArmed: videoPlayer.targetSelectionMode
     readonly property bool targetSelectionSupported:
         videoPlayer.targetSelectionSupported
     readonly property bool trackingSourceMatches:
@@ -54,8 +54,6 @@ Rectangle {
     // 拖框只用显示坐标，继续直接显示实时 GPU 纹理。松手后才为模板跟踪回读。
     readonly property bool cpuFrameConsumer: _templateTrackingStarted
     onCpuFrameConsumerChanged: videoPlayer.setCpuFrameConsumer(cpuFrameConsumer)
-    onTemplateSelectionArmedChanged:
-        videoPlayer.targetSelectionMode = templateSelectionArmed
     onStreamConnectedChanged: {
         if (isCcd) {
             ccdData.setVideoStreamConnected(streamConnected)
@@ -157,25 +155,8 @@ Rectangle {
             antialiasing: true
         }
 
-        Rectangle {
-            visible: root.templateTrackingActive
-            anchors.left: parent.left
-            anchors.bottom: parent.bottom
-            anchors.margins: 6
-            width: trackingStatusText.implicitWidth + 12
-            height: trackingStatusText.implicitHeight + 6
-            color: "#99000000"
-            radius: 3
-
-            Text {
-                id: trackingStatusText
-                anchors.centerIn: parent
-                color: targetTracker.status === 3 ? "#FFB74D"
-                     : (targetTracker.status === 4 ? "#EF5350" : "#69F0AE")
-                font.pixelSize: 11
-                text: "模板跟踪: " + targetTracker.statusText
-                      + "  " + (targetTracker.confidence * 100).toFixed(0) + "%"
-            }
+        TrackingStatusOverlay {
+            videoSource: videoPlayer
         }
     }
 
@@ -394,11 +375,7 @@ Rectangle {
             return
 
         if (templateSelectionArmed) {
-            templateSelectionArmed = false
-            _templateSelectionX = 0
-            _templateSelectionY = 0
-            _templateSelectionWidth = 0
-            _templateSelectionHeight = 0
+            videoPlayer.cancelTargetSelection()
             return
         }
 
@@ -413,7 +390,7 @@ Rectangle {
     }
 
     function cancelTemplateTracking() {
-        const shouldStop = ownsTemplateTracking()
+        const shouldStop = trackingSourceMatches
         templateSelectionArmed = false
         _templateTrackingStarted = false
         _templateSelectionX = 0
@@ -496,11 +473,15 @@ Rectangle {
         }
 
         onTargetSelectionChanged: {
+            if (view !== videoPlayer)
+                return
             root._templateSelectionX = x
             root._templateSelectionY = y
             root._templateSelectionWidth = width
             root._templateSelectionHeight = height
         }
+
+        onTargetSelectionCanceled: root.cancelTemplateTracking()
 
         onTargetSelectionCompleted: {
             root.templateSelectionArmed = false
