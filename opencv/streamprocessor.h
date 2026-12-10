@@ -210,6 +210,8 @@ private:
     // ── 手动框选局部模板跟踪 ──
     TargetTracker m_templateTracker;
     TrackingBoxDisplayFilter m_templateDisplayFilter;
+    VlcVideoItem *m_lastProcessedSource = nullptr;
+    quint64 m_lastProcessedFrameSerial = 0;
     bool m_templateTrackingActive = false;
     bool m_templateTrackRequestPending = false;
     bool m_templatePassthroughAfterLost = false;

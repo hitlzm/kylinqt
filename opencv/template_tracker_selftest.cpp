@@ -845,106 +845,176 @@ void testCoastingSearchScalesWithSelectionBox()
 
 void testTrackingBoxDisplayFilter()
 {
-    TrackingBoxDisplayConfig config;
-    config.updateThresholdPx = 3.0f;
-    config.maxHoldFrames = 12;
-    TrackingBoxDisplayFilter filter(config);
+    TrackingBoxDisplayFilter filter;
     TrackResult display;
+    qint64 timestamp = 0;
+    auto feed = [&](TrackResult source) {
+        source.frameTimestampNs = timestamp;
+        timestamp += 33333333;
+        require(filter.update(source, &display), "valid frame has a display box");
+        return source;
+    };
+    auto restart = [&]() {
+        filter.reset();
+        timestamp = 0;
+        feed(trackedBox(100.0f, 100.0f));
+    };
+    auto at = [&](float x, float y) {
+        return cv::norm(display.center - cv::Point2f(x, y)) < 1.0e-4f;
+    };
 
-    TrackResult source = trackedBox(100.0f, 100.0f);
-    require(filter.update(source, &display),
-            "first display box is committed immediately");
-    require(std::fabs(display.center.x - 100.0f) <= 1.0e-6f,
-            "first display box uses the current tracking center");
+    restart();
+    feed(trackedBox(103.0f, 104.0f));
+    require(at(103.0f, 104.0f), "small motion is not delayed");
+    feed(trackedBox(115.0f, 104.0f));
+    require(at(109.0f, 104.0f), "normal motion still has a six-pixel step limit");
 
-    source = trackedBox(102.0f, 100.0f);
-    require(filter.update(source, &display),
-            "small display change is accepted");
-    require(std::fabs(display.center.x - 102.0f) <= 1.0e-6f,
-            "small display change updates immediately");
+    restart();
+    const TrackResult diagonal = trackedBox(112.0f, 116.0f);
+    feed(diagonal);
+    require(at(103.6f, 104.8f), "limit applies to 2D distance, not each axis");
+    require(diagonal.center == cv::Point2f(112.0f, 116.0f),
+            "display filtering does not change the raw control position");
 
-    source = trackedBox(112.0f, 100.0f);
-    source.confidence = 0.7f;
-    require(filter.update(source, &display),
-            "large display change keeps a drawable box");
-    require(std::fabs(display.center.x - 102.0f) <= 1.0e-6f,
-            "large display change holds the previous box");
+    restart();
+    feed(trackedBox(160.0f, 100.0f));
+    require(at(100.0f, 100.0f), "first unexpected sixty-pixel jump is held");
+    feed(trackedBox(160.0f, 100.0f));
+    require(at(100.0f, 100.0f), "two frames are not sufficient to confirm a jump");
+    feed(trackedBox(160.0f, 100.0f));
+    require(at(106.0f, 100.0f), "third stable frame confirms but cannot snap");
+    for (int step = 2; step <= 10; ++step) {
+        const cv::Point2f previous = display.center;
+        feed(trackedBox(160.0f, 100.0f));
+        require(cv::norm(display.center - previous) <= 6.0001f,
+                "confirmed jump never bypasses the step limit");
+        require(at(100.0f + 6.0f * step, 100.0f),
+                "confirmed position is approached without re-entering confirmation");
+    }
 
-    source = trackedBox(104.0f, 100.0f);
-    source.confidence = 0.6f;
-    require(filter.update(source, &display),
-            "small change during hold is accepted");
-    require(std::fabs(display.center.x - 104.0f) <= 1.0e-6f,
-            "small change during hold commits immediately");
-    require(std::fabs(display.confidence - 0.6f) <= 1.0e-6f,
-            "committed box keeps current tracking metadata");
+    restart();
+    feed(trackedBox(160.0f, 100.0f));
+    feed(trackedBox(102.0f, 100.0f));
+    require(at(102.0f, 100.0f), "one-frame outlier does not displace the box");
+
+    restart();
+    TrackResult low = trackedBox(160.0f, 100.0f);
+    low.confidence = 0.64f;
+    for (int frame = 0; frame < 20; ++frame)
+        feed(low);
+    require(at(100.0f, 100.0f), "no timeout accepts a low-confidence jump");
+    TrackResult good = low;
+    good.confidence = 0.65f;
+    feed(good);
+    feed(low);
+    feed(good);
+    feed(good);
+    require(at(100.0f, 100.0f), "low confidence interrupts consecutive confirmation");
+    feed(good);
+    require(at(106.0f, 100.0f), "confidence threshold is inclusive");
+
+    restart();
+    for (float x : {160.0f, 180.0f, 150.0f})
+        feed(trackedBox(x, 100.0f));
+    require(at(100.0f, 100.0f), "inconsistent candidate direction restarts confirmation");
+    feed(trackedBox(151.0f, 100.0f));
+    require(at(100.0f, 100.0f), "restarted candidate still needs three frames");
+    feed(trackedBox(153.0f, 100.0f));
+    require(at(106.0f, 100.0f), "positions within five pixels confirm a stationary jump");
+
+    restart();
+    for (int frame = 1; frame <= 3; ++frame) {
+        TrackResult rapid = trackedBox(100.0f + 60.0f * frame, 100.0f);
+        rapid.velocity = cv::Point2f(1800.0f, 0.0f);
+        feed(rapid);
+        require(at(frame < 3 ? 100.0f : 106.0f, 100.0f),
+                "candidate velocity cannot prematurely validate its own jump");
+    }
 
     filter.reset();
-    source = trackedBox(100.0f, 100.0f);
-    require(filter.update(source, &display),
-            "timeout test starts from a committed box");
-    for (int frame = 1; frame <= config.maxHoldFrames; ++frame) {
-        source = trackedBox(120.0f, 100.0f);
-        require(filter.update(source, &display),
-                "held display frame remains drawable");
-        if (frame < config.maxHoldFrames) {
-            require(std::fabs(display.center.x - 100.0f) <= 1.0e-6f,
-                    "large change remains held before timeout");
+    timestamp = 0;
+    TrackResult rapid = trackedBox(100.0f, 100.0f);
+    rapid.velocity = cv::Point2f(900.0f, 0.0f);
+    feed(rapid);
+    float totalMovement = 0.0f;
+    for (int frame = 1; frame <= 10; ++frame) {
+        const cv::Point2f previous = display.center;
+        rapid = trackedBox(100.0f + 30.0f * frame, 100.0f);
+        rapid.velocity = cv::Point2f(900.0f, 0.0f);
+        feed(rapid);
+        totalMovement += cv::norm(display.center - previous);
+        require(at(100.0f + 6.0f * frame, 100.0f),
+                "prediction uses unsmoothed motion and fast motion is always limited");
+        if (frame % 5 == 0) {
+            require(totalMovement <= 30.0001f, "five updates travel at most thirty pixels");
+            totalMovement = 0.0f;
         }
     }
-    require(std::fabs(display.center.x - 120.0f) <= 1.0e-6f,
-            "large display change commits at the hold timeout");
+    // Two nominal frame intervals elapsed: prediction uses time, display earns one step.
+    timestamp += 33333333;
+    rapid = trackedBox(460.0f, 100.0f);
+    rapid.velocity = cv::Point2f(900.0f, 0.0f);
+    feed(rapid);
+    require(at(166.0f, 100.0f), "dropped frames do not accumulate display movement");
 
-    filter.reset();
-    source = trackedBox(100.0f, 100.0f);
-    source.confidence = 0.9f;
-    require(filter.update(source, &display),
-            "confidence-gated timeout starts from a committed box");
-    for (int frame = 1; frame <= config.maxHoldFrames; ++frame) {
-        source = trackedBox(120.0f + frame * 5.0f, 100.0f);
-        source.confidence = 0.5f;
-        require(filter.update(source, &display),
-                "low-confidence candidate remains drawable");
+    restart();
+    TrackResult repeated = feed(trackedBox(160.0f, 100.0f));
+    for (int retry = 0; retry < 20; ++retry)
+        require(filter.update(repeated, &display), "duplicate frame keeps the previous box");
+    require(at(100.0f, 100.0f), "duplicates do not count as confirmation frames");
+    feed(trackedBox(160.0f, 100.0f));
+    require(at(100.0f, 100.0f), "second distinct frame still waits");
+    repeated = feed(trackedBox(160.0f, 100.0f));
+    require(at(106.0f, 100.0f), "third distinct frame confirms");
+    filter.update(repeated, &display);
+    repeated.frameTimestampNs -= 33333333;
+    filter.update(repeated, &display);
+    require(at(106.0f, 100.0f), "duplicate and older frames cannot move the display");
+
+    restart();
+    feed(trackedBox(160.0f, 100.0f));
+    timestamp += 500000000;
+    feed(trackedBox(160.0f, 100.0f));
+    feed(trackedBox(160.0f, 100.0f));
+    require(at(100.0f, 100.0f), "long frame gap breaks consecutive confirmation");
+    feed(trackedBox(160.0f, 100.0f));
+    require(at(106.0f, 100.0f), "confirmation restarts after the gap");
+
+    restart();
+    TrackResult coasting = trackedBox(160.0f, 100.0f);
+    coasting.status = TrackStatus::Coasting;
+    for (int frame = 0; frame < 5; ++frame)
+        feed(coasting);
+    require(at(100.0f, 100.0f), "coasting predictions cannot confirm an abnormal observation");
+    coasting = trackedBox(112.0f, 100.0f);
+    coasting.status = TrackStatus::Coasting;
+    feed(coasting);
+    require(at(106.0f, 100.0f), "normal coasting is also step limited");
+
+    restart();
+    for (int frame = 0; frame < 20; ++frame) {
+        const cv::Size2f previous = display.box.size();
+        feed(trackedBox(100.0f, 100.0f, 50.0f, 10.0f));
+        require(std::fabs(display.box.width - previous.width) <= 2.0001f
+                && std::fabs(display.box.height - previous.height) <= 2.0001f,
+                "width and height each change by at most two pixels");
+        require(at(100.0f, 100.0f)
+                && std::fabs(display.box.x + display.box.width * 0.5f - 100.0f) < 1.0e-4f
+                && std::fabs(display.box.y + display.box.height * 0.5f - 100.0f) < 1.0e-4f,
+                "size smoothing keeps the rectangle and crosshair centered together");
     }
-    require(std::fabs(display.center.x - 100.0f) <= 1.0e-6f,
-            "timeout does not commit a lower-confidence unstable candidate");
+    require(display.box.width == 50.0f && display.box.height == 10.0f,
+            "size smoothing eventually reaches the requested size");
 
-    source = trackedBox(180.0f, 100.0f);
-    source.confidence = 0.5f;
-    require(filter.update(source, &display),
-            "stable low-confidence position remains drawable");
-    require(std::fabs(display.center.x - 180.0f) <= 1.0e-6f,
-            "two consecutive stable positions commit after timeout");
-
+    TrackResult lost;
+    lost.status = TrackStatus::Lost;
+    require(!filter.update(lost, &display), "lost target clears the display filter");
+    timestamp = 0;
+    feed(trackedBox(400.0f, 200.0f));
+    require(at(400.0f, 200.0f), "new target is initialized immediately after loss");
     filter.reset();
-    source = trackedBox(100.0f, 100.0f);
-    require(filter.update(source, &display),
-            "size-change test starts from a committed box");
-    source = trackedBox(100.0f, 100.0f, 26.0f, 20.0f);
-    require(filter.update(source, &display),
-            "large size change keeps a drawable box");
-    require(std::fabs(display.box.width - 20.0f) <= 1.0e-6f,
-            "large size change holds the previous box");
-
-    filter.reset();
-    source = trackedBox(100.0f, 100.0f);
-    source.confidence = 0.9f;
-    require(filter.update(source, &display),
-            "fast display test starts from a committed box");
-
-    source = trackedBox(112.0f, 100.0f);
-    source.confidence = 0.6f;
-    require(filter.update(source, &display),
-            "single fast display step remains drawable");
-    require(std::fabs(display.center.x - 100.0f) <= 1.0e-6f,
-            "single fast display step is not committed");
-
-    source = trackedBox(124.0f, 100.0f);
-    source.confidence = 0.6f;
-    require(filter.update(source, &display),
-            "second consistent fast step is drawable");
-    require(std::fabs(display.center.x - 124.0f) <= 1.0e-6f,
-            "consistent fast motion commits without waiting for hold timeout");
+    feed(trackedBox(20.0f, 20.0f));
+    require(at(20.0f, 20.0f), "manual reselection clears old positions and limits");
 }
 
 void testAmbiguousPeakRejected()

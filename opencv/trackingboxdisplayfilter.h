@@ -8,16 +8,20 @@
 
 struct TrackingBoxDisplayConfig
 {
-    float updateThresholdPx = 5.0f;
-    int maxHoldFrames = 12;
-    float minFastMotionConfidence = 0.55f;
+    float maxCenterStepPx = 6.0f;          // 显示中心每个新视频帧的最大二维位移。
+    float abnormalDeviationPx = 20.0f;    // 相对已接受运动轨迹预测位置的异常阈值。
+    int confirmationFrames = 3;           // 异常候选所需的连续确认帧数。
+    float candidateTolerancePx = 5.0f;     // 静止候选相对首个候选的稳定范围。
+    float minConfirmationConfidence = 0.65f;
+    float maxSizeStepPx = 2.0f;            // 框宽、高每帧各自的最大变化量。
 };
 
 /**
- * @brief 跟踪框显示提交器
+ * @brief 显示框异常确认和逐帧限速，不改变原始跟踪结果或外引导中心。
  *
- * 只控制界面框的提交时刻，不修改 TrackResult 中的原始跟踪结果。小幅变化
- * 立即显示；大幅变化先保持旧框，到期后还需置信度不降低或新位置连续稳定。
+ * 预测只使用本过滤器已经接受的原始中心/速度，不能使用滞后的显示中心，
+ * 也不能在确认期间采用可疑结果更新的速度。确认成功后仍必须经过限速。
+ * 调用方每个新视频帧只更新一次；重复/倒序时间戳不计数、不移动显示框。
  */
 class TrackingBoxDisplayFilter
 {
@@ -30,200 +34,190 @@ public:
 
     void setConfig(const TrackingBoxDisplayConfig &config)
     {
-        m_config.updateThresholdPx =
-                std::isfinite(config.updateThresholdPx)
-                ? std::max(0.0f, config.updateThresholdPx) : 5.0f;
-        m_config.maxHoldFrames = std::max(1, config.maxHoldFrames);
-        m_config.minFastMotionConfidence =
-                std::isfinite(config.minFastMotionConfidence)
-                ? std::max(0.0f, std::min(
-                      1.0f, config.minFastMotionConfidence))
-                : 0.55f;
+        m_config.maxCenterStepPx = nonNegative(config.maxCenterStepPx, 6.0f);
+        m_config.abnormalDeviationPx = nonNegative(config.abnormalDeviationPx, 20.0f);
+        m_config.confirmationFrames = std::max(1, config.confirmationFrames);
+        m_config.candidateTolerancePx = nonNegative(config.candidateTolerancePx, 5.0f);
+        m_config.minConfirmationConfidence = std::min(
+                    1.0f, nonNegative(config.minConfirmationConfidence, 0.65f));
+        m_config.maxSizeStepPx = nonNegative(config.maxSizeStepPx, 2.0f);
+        reset();
     }
 
     const TrackingBoxDisplayConfig &config() const { return m_config; }
 
     void reset()
     {
-        m_committed = TrackResult();
-        m_hasCommitted = false;
-        m_holding = false;
-        m_heldFrames = 0;
-        m_candidateStableFrames = 0;
-        m_candidateMotionFrames = 0;
-        m_hasCandidateMotion = false;
-        m_hasCandidatePosition = false;
+        m_hasDisplay = false;
+        m_display = TrackResult();
+        m_reference = TrackResult();
+        m_lastTimestampNs = 0;
+        m_pendingFrames = 0;
     }
 
     bool update(const TrackResult &source, TrackResult *displayResult)
     {
-        if (!displayResult) {
+        if (!displayResult)
             return false;
-        }
 
-        const bool drawable = source.status == TrackStatus::Tracking
-                || source.status == TrackStatus::Coasting;
-        if (!drawable || source.box.width <= 0.0f
-                || source.box.height <= 0.0f) {
+        if ((source.status != TrackStatus::Tracking
+             && source.status != TrackStatus::Coasting)
+                || !finitePoint(source.center)
+                || !std::isfinite(source.box.x) || !std::isfinite(source.box.y)
+                || !std::isfinite(source.box.width) || !std::isfinite(source.box.height)
+                || source.box.width <= 0.0f || source.box.height <= 0.0f) {
             reset();
             return false;
         }
 
+        if (!m_hasDisplay) {
+            m_hasDisplay = true;
+            m_display = source;
+            acceptReference(source);
+            m_lastTimestampNs = source.frameTimestampNs;
+            *displayResult = m_display;
+            return true;
+        }
+        if (source.frameTimestampNs <= m_lastTimestampNs) {
+            *displayResult = m_display;
+            return true;
+        }
+        // 长时间断帧不能算作“连续”确认，也不能积攒显示位移额度。
+        if (secondsBetween(source.frameTimestampNs, m_lastTimestampNs) > 0.25f)
+            m_pendingFrames = 0;
+        m_lastTimestampNs = source.frameTimestampNs;
+
+        const float predictionDt = std::min(0.25f, secondsBetween(
+                    source.frameTimestampNs, m_reference.frameTimestampNs));
+        const cv::Point2f predictedCenter =
+                m_reference.center + m_reference.velocity * predictionDt;
+        const bool abnormal = cv::norm(source.center - predictedCenter)
+                > m_config.abnormalDeviationPx;
+
+        if (abnormal && !confirmCandidate(source)) {
+            holdGeometry(source, displayResult);
+            return true;
+        }
+
+        acceptReference(source);
         *displayResult = source;
-        if (!m_hasCommitted) {
-            commit(source);
-            return true;
-        }
-
-        const float change = boxChange(source.box, m_committed.box);
-        if (change <= m_config.updateThresholdPx) {
-            commit(source);
-            return true;
-        }
-
-        if (!m_holding) {
-            m_holding = true;
-            m_heldFrames = 1;
-            m_candidateStableFrames = 1;
-            const cv::Point2f committedCenter =
-                    boxCenter(m_committed.box);
-            const cv::Point2f currentCenter = boxCenter(source.box);
-            m_lastCandidateMotion = currentCenter - committedCenter;
-            m_hasCandidateMotion =
-                    cv::norm(m_lastCandidateMotion)
-                    >= std::max(1.0f, m_config.updateThresholdPx)
-                    && source.status == TrackStatus::Tracking
-                    && std::isfinite(source.confidence)
-                    && source.confidence
-                       >= m_config.minFastMotionConfidence;
-            m_candidateMotionFrames = m_hasCandidateMotion ? 1 : 0;
-            m_lastCandidateBox = source.box;
-            m_hasCandidatePosition = true;
-        } else {
-            ++m_heldFrames;
-            if (m_hasCandidatePosition
-                    && boxChange(source.box, m_lastCandidateBox)
-                       <= m_config.updateThresholdPx) {
-                ++m_candidateStableFrames;
-            } else {
-                m_candidateStableFrames = 1;
-            }
-
-            // 持续同方向快速运动时，要求“两帧位置都接近”会把显示框永久
-            // 冻住。这里识别连续运动轨迹：位置虽然每帧变化很大，但运动
-            // 方向和步长稳定时允许快速提交。单帧大跳变仍会被挡在保持状态。
-            if (m_hasCandidatePosition) {
-                const cv::Point2f previousCenter =
-                        boxCenter(m_lastCandidateBox);
-                const cv::Point2f currentCenter = boxCenter(source.box);
-                const cv::Point2f candidateMotion =
-                        currentCenter - previousCenter;
-                const float candidateMotionPx = cv::norm(candidateMotion);
-                const float minimumMotionPx =
-                        std::max(1.0f, m_config.updateThresholdPx);
-                const bool moving =
-                        candidateMotionPx >= minimumMotionPx
-                        && source.status == TrackStatus::Tracking
-                        && std::isfinite(source.confidence)
-                        && source.confidence
-                           >= m_config.minFastMotionConfidence;
-                if (moving && m_hasCandidateMotion) {
-                    const float previousMotionPx =
-                            cv::norm(m_lastCandidateMotion);
-                    const float denominator =
-                            candidateMotionPx * previousMotionPx
-                            + 1.0e-6f;
-                    const float directionCosine =
-                            candidateMotion.dot(m_lastCandidateMotion)
-                            / denominator;
-                    const float speedRatio =
-                            candidateMotionPx
-                            / std::max(previousMotionPx, 1.0e-6f);
-                    if (directionCosine >= 0.90f
-                            && speedRatio >= 0.50f
-                            && speedRatio <= 2.0f) {
-                        ++m_candidateMotionFrames;
-                    } else {
-                        m_candidateMotionFrames = 1;
-                    }
-                } else if (moving) {
-                    m_candidateMotionFrames = 1;
-                } else {
-                    m_candidateMotionFrames = 0;
-                }
-                m_lastCandidateMotion = candidateMotion;
-                m_hasCandidateMotion = moving;
-            }
-            m_lastCandidateBox = source.box;
-            m_hasCandidatePosition = true;
-        }
-
-        if (m_candidateMotionFrames >= 2) {
-            commit(source);
-            return true;
-        }
-
-        const float sourceConfidence =
-                std::isfinite(source.confidence) ? source.confidence : 0.0f;
-        const float displayedConfidence =
-                std::isfinite(m_committed.confidence)
-                ? m_committed.confidence : 0.0f;
-        const bool confidenceNotLower =
-                sourceConfidence >= displayedConfidence;
-        const bool newPositionConfirmed =
-                m_candidateStableFrames >= 2;
-        if (m_heldFrames >= m_config.maxHoldFrames
-                && (confidenceNotLower || newPositionConfirmed)) {
-            commit(source);
-            return true;
-        }
-
-        displayResult->box = m_committed.box;
-        displayResult->center = m_committed.center;
+        const cv::Point2f delta = source.center - m_display.center;
+        const float distance = cv::norm(delta);
+        const float scale = distance > 0.0f
+                ? std::min(1.0f, m_config.maxCenterStepPx / distance) : 0.0f;
+        displayResult->center = m_display.center + delta * scale;
+        displayResult->box.width = limitedSize(m_display.box.width, source.box.width);
+        displayResult->box.height = limitedSize(m_display.box.height, source.box.height);
+        displayResult->box.x = displayResult->center.x - displayResult->box.width * 0.5f;
+        displayResult->box.y = displayResult->center.y - displayResult->box.height * 0.5f;
+        m_display = *displayResult;
         return true;
     }
 
 private:
-    static cv::Point2f boxCenter(const cv::Rect2f &box)
+    static float nonNegative(float value, float fallback)
     {
-        return cv::Point2f(box.x + box.width * 0.5f,
-                           box.y + box.height * 0.5f);
+        return std::isfinite(value) ? std::max(0.0f, value) : fallback;
     }
 
-    static float boxChange(const cv::Rect2f &lhs, const cv::Rect2f &rhs)
+    static bool finitePoint(const cv::Point2f &point)
     {
-        const cv::Point2f lhsCenter = boxCenter(lhs);
-        const cv::Point2f rhsCenter = boxCenter(rhs);
-        const float centerDistance = cv::norm(lhsCenter - rhsCenter);
-        const float widthChange = std::fabs(lhs.width - rhs.width);
-        const float heightChange = std::fabs(lhs.height - rhs.height);
-        return std::max(centerDistance,
-                        std::max(widthChange, heightChange));
+        return std::isfinite(point.x) && std::isfinite(point.y);
     }
 
-    void commit(const TrackResult &source)
+    static float secondsBetween(qint64 current, qint64 previous)
     {
-        m_committed = source;
-        m_hasCommitted = true;
-        m_holding = false;
-        m_heldFrames = 0;
-        m_candidateStableFrames = 0;
-        m_candidateMotionFrames = 0;
-        m_hasCandidateMotion = false;
-        m_hasCandidatePosition = false;
+        return static_cast<float>(std::max(
+                    0.0, (static_cast<double>(current) - previous) / 1.0e9));
+    }
+
+    void acceptReference(const TrackResult &source)
+    {
+        m_reference = source;
+        if (!finitePoint(m_reference.velocity))
+            m_reference.velocity = cv::Point2f();
+        m_pendingFrames = 0;
+    }
+
+    void startCandidate(const TrackResult &source)
+    {
+        m_pendingFrames = 1;
+        m_candidateAnchor = source.center;
+        m_candidateLastCenter = source.center;
+        m_candidateLastTimestampNs = source.frameTimestampNs;
+        m_candidateStable = true;
+        m_candidateMoving = true;
+        m_candidateVelocity = cv::Point2f();
+    }
+
+    bool confirmCandidate(const TrackResult &source)
+    {
+        // 惯性结果不构成真实观测，不能用于确认一次远距离跳变。
+        if (source.status != TrackStatus::Tracking
+                || !std::isfinite(source.confidence)
+                || source.confidence < m_config.minConfirmationConfidence) {
+            m_pendingFrames = 0;
+            return false;
+        }
+        if (m_pendingFrames == 0) {
+            startCandidate(source);
+        } else {
+            const float dt = secondsBetween(
+                        source.frameTimestampNs, m_candidateLastTimestampNs);
+            const cv::Point2f velocity =
+                    (source.center - m_candidateLastCenter) / std::max(dt, 1.0e-6f);
+            const float speed = cv::norm(velocity);
+            m_candidateStable = m_candidateStable
+                    && cv::norm(source.center - m_candidateAnchor)
+                       <= m_config.candidateTolerancePx;
+            bool consistentMotion = speed > 1.0e-3f;
+            if (m_pendingFrames >= 2) {
+                const float previousSpeed = cv::norm(m_candidateVelocity);
+                const float directionCosine = velocity.dot(m_candidateVelocity)
+                        / std::max(speed * previousSpeed, 1.0e-6f);
+                const float speedRatio = speed / std::max(previousSpeed, 1.0e-6f);
+                consistentMotion = consistentMotion && directionCosine >= 0.90f
+                        && speedRatio >= 0.50f && speedRatio <= 2.0f;
+            }
+            m_candidateMoving = m_candidateMoving && consistentMotion;
+            if (!m_candidateStable && !m_candidateMoving) {
+                startCandidate(source);
+            } else {
+                ++m_pendingFrames;
+                m_candidateLastCenter = source.center;
+                m_candidateLastTimestampNs = source.frameTimestampNs;
+                m_candidateVelocity = velocity;
+            }
+        }
+        return m_pendingFrames >= m_config.confirmationFrames;
+    }
+
+    float limitedSize(float previous, float requested) const
+    {
+        return previous + std::max(-m_config.maxSizeStepPx,
+                                   std::min(m_config.maxSizeStepPx, requested - previous));
+    }
+
+    void holdGeometry(const TrackResult &source, TrackResult *displayResult)
+    {
+        *displayResult = source;
+        displayResult->center = m_display.center;
+        displayResult->box = m_display.box;
+        m_display = *displayResult;
     }
 
     TrackingBoxDisplayConfig m_config;
-    TrackResult m_committed;
-    bool m_hasCommitted = false;
-    bool m_holding = false;
-    int m_heldFrames = 0;
-    int m_candidateStableFrames = 0;
-    int m_candidateMotionFrames = 0;
-    bool m_hasCandidateMotion = false;
-    bool m_hasCandidatePosition = false;
-    cv::Rect2f m_lastCandidateBox;
-    cv::Point2f m_lastCandidateMotion;
+    bool m_hasDisplay = false;
+    TrackResult m_display;
+    TrackResult m_reference;
+    qint64 m_lastTimestampNs = 0;
+    int m_pendingFrames = 0;
+    cv::Point2f m_candidateAnchor;
+    cv::Point2f m_candidateLastCenter;
+    cv::Point2f m_candidateVelocity;
+    qint64 m_candidateLastTimestampNs = 0;
+    bool m_candidateStable = false;
+    bool m_candidateMoving = false;
 };
 
 #endif // TRACKINGBOXDISPLAYFILTER_H

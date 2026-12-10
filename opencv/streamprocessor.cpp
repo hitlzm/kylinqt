@@ -345,6 +345,8 @@ void StreamProcessor::startTemplateTracking(int centerX,
 {
     m_templateTracker.reset();
     m_templateDisplayFilter.reset();
+    m_lastProcessedSource = nullptr;
+    m_lastProcessedFrameSerial = 0;
     m_templateRequestCenterX = centerX;
     m_templateRequestCenterY = centerY;
     m_templateRequestWidth = std::max(1, boxWidth);
@@ -380,6 +382,8 @@ void StreamProcessor::stopTemplateTracking()
     m_templateTracker.reset();
     m_templateDisplayFilter.reset();
     m_templateTimestamp.invalidate();
+    m_lastProcessedSource = nullptr;
+    m_lastProcessedFrameSerial = 0;
     m_centerX = -1;
     m_centerY = -1;
     emit targetCenterChanged(-1, -1);
@@ -504,8 +508,17 @@ void StreamProcessor::processFrame() {
 
     cv::Mat sourceFrame;
     if (activeSource) {
-        QImage rawFrame = activeSource->grabFrame();
+        quint64 frameSerial = 0;
+        QImage rawFrame = activeSource->grabFrame(&frameSerial);
         if (!rawFrame.isNull()) {
+            // QTimer 可能快于视频出帧；同一张 CPU 帧不能重复确认或积攒位移。
+            if (activeSource == m_lastProcessedSource
+                    && frameSerial == m_lastProcessedFrameSerial) {
+                m_timer->start(5);
+                return;
+            }
+            m_lastProcessedSource = activeSource;
+            m_lastProcessedFrameSerial = frameSerial;
             cv::Mat rgbaMat(rawFrame.height(), rawFrame.width(),
                             CV_8UC4, const_cast<uchar*>(rawFrame.bits()),
                             static_cast<size_t>(rawFrame.bytesPerLine()));

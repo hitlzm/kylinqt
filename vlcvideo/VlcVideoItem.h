@@ -92,7 +92,8 @@ protected:
 public:
     // ── StreamProcessor 接口 ──────────────────────────────
     /// 获取最新解码帧的深拷贝（线程安全，供外部消费者如 StreamProcessor 调用）
-    QImage grabFrame() const;
+    /// frameSerial 可选，返回与图像在同一把锁下取得的 CPU 帧序号。
+    QImage grabFrame(quint64 *frameSerial = nullptr) const;
 
     /// 提交处理后的帧用于渲染显示（线程安全，供 StreamProcessor 回传）。
     /// displayOriented=true 表示处理帧已经完成旋转和裁剪，渲染器不得重复应用
@@ -253,6 +254,7 @@ private:
     QImage m_frameBuf[2];
     int    m_writeIdx = 0;
     int    m_readyIdx = -1;             // -1 = 尚无就绪帧
+    quint64 m_cpuFrameSerial = 0; // guarded by m_frameMutex，跨重连单调递增
     mutable QMutex m_frameMutex;
     unsigned m_width = 0;
     unsigned m_height = 0;

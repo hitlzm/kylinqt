@@ -513,6 +513,7 @@ private:
 
                 m_item->m_readyIdx = m_item->m_writeIdx;
                 m_item->m_writeIdx = 1 - m_item->m_writeIdx;
+                ++m_item->m_cpuFrameSerial;
                 m_item->m_frameUpdated = true;
             }
         }
@@ -1045,9 +1046,11 @@ bool VlcVideoItem::readCcdRotationEnvironmentDefault()
 // StreamProcessor 接口
 // ══════════════════════════════════════════════════════════════════
 
-QImage VlcVideoItem::grabFrame() const
+QImage VlcVideoItem::grabFrame(quint64 *frameSerial) const
 {
     QMutexLocker lock(&m_frameMutex);
+    if (frameSerial)
+        *frameSerial = m_cpuFrameSerial;
     if (m_readyIdx < 0 || m_frameBuf[m_readyIdx].isNull())
         return QImage();
     // 渲染线程会在原缓冲上原位覆写（glReadPixels 直接写 buf.bits()），
