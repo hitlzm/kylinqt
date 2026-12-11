@@ -18,7 +18,7 @@ struct TrackConfig
     int fineSearchRadiusPx = 10;      // 在粗匹配位置周围精细搜索的半径（像素）。
     int minSearchMarginPx = 6;        // 常规搜索窗的最小外扩边距（像素）。
     int maxSearchMarginPx = 40;       // 常规搜索窗的最大外扩边距（像素）。
-    int recoverySearchMarginPx = 96;  // 恢复搜索窗的最大外扩边距（像素）。
+    int recoverySearchMarginPx = 96;  // 恢复搜索窗的最小外扩边距（像素）。
 
     double maxPeakToSecondPeakRatio = 0.85;         // 区分相近匹配结果时使用的最优与次优匹配代价比上限。
     int peakSuppressionRadiusPx = 3;                // 查找次优匹配时，在最优位置周围排除的半径（像素）。
@@ -48,10 +48,10 @@ struct TrackConfig
     double templateAlpha = 0.10;             // 更新当前模板时，新图像块所占的权重。
     double multiScaleTriggerMargin = 0.10;   // 多尺度搜索判定相对于接受置信度阈值的分数余量。
     int templateUpdateStableFrames = 3;      // 更新当前模板所需的连续稳定帧数。
-    int maxCoastFrames = 60;                 // 未接受观测时，允许连续输出预测位置的帧数。
+    int maxCoastFrames = 180;                // 未接受观测时，允许连续输出预测位置的帧数；30 fps 约 6 秒。
     int lostFrames = 15;                     // 预留的丢失帧数参数，当前丢失判定使用 maxCoastFrames。
-    double coastSearchMarginRatio = 2.0;     // 丢帧时搜索半径按目标框长边放大的倍率。
-    int coastSearchMarginMaxPx = 200;        // 丢帧搜索半径上限（像素），防止退化到全图匹配。
+    double coastSearchMarginRatio = 3.0;     // 丢帧时搜索半径按目标框长边放大的倍率。
+    int coastSearchMarginMaxPx = 300;        // 丢帧搜索半径上限（像素），防止退化到全图匹配。
     double kcfMotionConsistencySupport = 0.15; // KCF 峰处运动支持低于该值时判定为被静止背景吸住，
                                                // 本帧不采用 KCF 位置，KCF 得分对模板候选取中性。
 
@@ -276,6 +276,7 @@ private:
     bool m_backgroundMotionReliable = false;
     cv::Point2f m_lastAcceptedCenter;
     bool m_hasLastAcceptedCenter = false;
+    qint64 m_lastAcceptedTimestampNs = 0;
     float m_lastAcceptedAppearance = 0.0f;
     float m_lastAcceptedMotionSupport = 0.5f;
     cv::Point2f m_pendingRecoveryDirection;

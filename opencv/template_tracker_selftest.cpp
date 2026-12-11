@@ -118,6 +118,41 @@ void require(bool condition, const char *message)
     }
 }
 
+void testCoastingRecoveryVelocityInterval()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.enableKcf = false;
+    config.enableMotionGate = false;
+    config.motionAssistIntervalFrames = 0;
+    tracker.setConfig(config);
+    cv::Rect target(80, 100, 24, 24);
+    const cv::Mat background = texturedScene(320, 240, 0x7193);
+    cv::Mat frame = background.clone();
+    drawSyntheticTarget(frame, target);
+    qint64 timestamp = 1000000000;
+    require(tracker.initialize(frame, target, timestamp), "velocity interval initialization");
+    for (int i = 0; i < 10; ++i) {
+        timestamp += 100000000;
+        require(tracker.process(frame, timestamp).status == TrackStatus::Tracking,
+                "stationary target remains tracked");
+    }
+    for (int i = 0; i < 5; ++i) {
+        timestamp += 100000000;
+        require(tracker.process(background, timestamp).status == TrackStatus::Coasting,
+                "missing target enters coasting");
+    }
+    target.x += 6;
+    frame = background.clone();
+    drawSyntheticTarget(frame, target);
+    timestamp += 100000000;
+    const TrackResult recovered = tracker.process(frame, timestamp);
+    require(recovered.status == TrackStatus::Tracking,
+            "nearby target recovers after coasting");
+    require(recovered.velocity.x > 0.0f && recovered.velocity.x < 14.0f,
+            "recovered velocity uses entire interval between measurements");
+}
+
 void testMovingTarget()
 {
     TargetTracker tracker;
@@ -908,6 +943,49 @@ void testCoastingSearchScalesWithSelectionBox()
             "coasting search range scales with the selection box size");
 }
 
+// A slow target can take several seconds to emerge from an occluder.
+void testLongOcclusionRecovery()
+{
+    TargetTracker tracker;
+    TrackConfig config;
+    config.enableKcf = false;
+    tracker.setConfig(config);
+    const cv::Mat background = texturedScene(320, 240, 0x2867);
+    cv::Rect target(65, 95, 24, 24);
+    cv::Mat first = background.clone();
+    drawSyntheticTarget(first, target);
+    require(tracker.initialize(first, cv::Rect2f(target), 1),
+            "long occlusion initialization");
+    qint64 timestamp = 1;
+    const cv::Rect occluder(55, 85, 70, 45);
+    for (int i = 0; i < 90; ++i) {
+        cv::Mat frame = background.clone();
+        cv::Rect hidden = target;
+        hidden.x += (36 * i) / 90;
+        drawSyntheticTarget(frame, hidden);
+        cv::rectangle(frame, occluder, cv::Scalar(24), cv::FILLED);
+        timestamp += 33333333;
+        const TrackResult missing = tracker.process(frame, timestamp);
+        require(missing.status == TrackStatus::Coasting,
+                "long occlusion remains eligible for recovery");
+    }
+    target.x = occluder.x + occluder.width;
+    bool recovered = false;
+    for (int i = 0; i < 8; ++i) {
+        cv::Mat frame = background.clone();
+        drawSyntheticTarget(frame, target);
+        cv::rectangle(frame, occluder, cv::Scalar(24), cv::FILLED);
+        timestamp += 33333333;
+        const TrackResult result = tracker.process(frame, timestamp);
+        if (result.status == TrackStatus::Tracking && centerError(result, target) <= 8.0f) {
+            recovered = true;
+            break;
+        }
+        ++target.x;
+    }
+    require(recovered, "slow target is reacquired after long occlusion");
+}
+
 // A distant candidate must enter recovery confirmation, even when it moves
 // less than two pixels per frame or stops after emerging from an occlusion.
 void testSlowAndStationaryDistantRecovery()
@@ -1344,8 +1422,10 @@ void testInvalidInitialization()
 
 int main()
 {
+    testLongOcclusionRecovery();
     testSlowAndStationaryDistantRecovery();
     testDistantRecoveryDoesNotAcceptIsolatedOrDifferentTarget();
+    testCoastingRecoveryVelocityInterval();
     testMovingTarget();
     testFastTargetStartupRecovery();
     testStationaryTarget();

@@ -330,6 +330,7 @@ void TargetTracker::reset()
     m_backgroundMotionReliable = false;
     m_lastAcceptedCenter = cv::Point2f();
     m_hasLastAcceptedCenter = false;
+    m_lastAcceptedTimestampNs = 0;
     m_lastAcceptedAppearance = 0.0f;
     m_lastAcceptedMotionSupport = 0.5f;
     m_pendingRecoveryDirection = cv::Point2f();
@@ -422,6 +423,7 @@ bool TargetTracker::initialize(const cv::Mat &gray,
     resetKalman(targetCenter);
     m_lastAcceptedCenter = targetCenter;
     m_hasLastAcceptedCenter = true;
+    m_lastAcceptedTimestampNs = timestampNs;
     m_lastAcceptedAppearance = 1.0f;
     m_lastAcceptedMotionSupport = 0.5f;
     // KCF 初始化失败（例如选框内几乎没有纹理）不影响灰度模板通道。
@@ -1145,12 +1147,21 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs,
         // 初始几帧没有可靠速度先验，只靠 Kalman 会在匀速目标启动时
         // 产生明显滞后。用相邻匹配中心估计速度，并短时增加测量权重；
         // Kalman 仍负责搜索预测、惯性外推和协方差更新。
+        // 丢帧后两次确认中心之间跨越多帧，不能用当前单帧时间差
+        // 计算整段位移的速度；时间戳无效时跳过该额外速度修正。
+        const bool validMeasurementInterval = !wasCoasting
+                || (m_lastAcceptedTimestampNs > 0
+                    && timestampNs > m_lastAcceptedTimestampNs);
+        const float measurementDt = wasCoasting && validMeasurementInterval
+                ? static_cast<float>((timestampNs - m_lastAcceptedTimestampNs) / 1.0e9)
+                : dt;
         if (!rapidCameraJump && !motionRecentered && !slowRecoveryConfirmed
-                && m_hasLastAcceptedCenter && dt > 0.0f) {
+                && m_hasLastAcceptedCenter && measurementDt > 0.0f
+                && (recoveryMotionConfirmed || validMeasurementInterval)) {
             const cv::Point2f measuredVelocity = wasCoasting && recoveryMotionConfirmed
                     ? recoveredVelocity
-                    : cv::Point2f((measurementCenter.x - m_lastAcceptedCenter.x) / dt,
-                                  (measurementCenter.y - m_lastAcceptedCenter.y) / dt);
+                    : cv::Point2f((measurementCenter.x - m_lastAcceptedCenter.x) / measurementDt,
+                                  (measurementCenter.y - m_lastAcceptedCenter.y) / measurementDt);
             const float velocityBlend = m_consecutiveStableFrames <= 6
                     ? 0.65f : 0.30f;
             cv::Point2f velocity(corrected.at<float>(2),
@@ -1208,6 +1219,7 @@ TrackResult TargetTracker::process(const cv::Mat &gray, qint64 timestampNs,
         }
         m_lastAcceptedCenter = measurementCenter;
         m_hasLastAcceptedCenter = true;
+        m_lastAcceptedTimestampNs = timestampNs;
         m_lastAcceptedAppearance = best.appearance;
         m_lastAcceptedMotionSupport = best.motionSupport;
 
